@@ -1,0 +1,30 @@
+[package]
+name = "bignativeimport"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Imports large local files into dc0: detects the schema, cleans the values, sends the rows"
+repository = "https://github.com/masloffvs/dc0-bignativeimport"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+csv = "1"
+encoding_rs = "0.8"
+encoding_rs_io = "0.1"
+indicatif = "0.18"
+phonenumber = "0.3"
+rpassword = "7"
+# The default provider of rustls (aws-lc) needs NASM and CMake to build, ring does not
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
