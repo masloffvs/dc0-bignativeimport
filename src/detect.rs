@@ -1,11 +1,12 @@
 //! Looks at the headers and at a sample of the values and decides what every column is: its type and its filters.
 //! A doubt is resolved towards text that stays as it is: a wrong type loses rows, a wrong filter spoils values.
+//! Columns of a database dump keep the types the database declares and their values are not cleaned.
 
-use crate::driver::{self, Options, RecordSource};
+use crate::driver::{self, Declared, Driver, Options, RecordSource, Table};
 use crate::filters::{self, DateOrder, Filter, date_order};
 use crate::plan::{Column, ColumnType, OnInvalid, Plan, Source, Target};
 use crate::text::{has_cyrillic, identifier, translit, unique, words};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -17,6 +18,8 @@ pub struct Settings {
     pub options: Options,
     pub project: Option<String>,
     pub table: Option<String>,
+    /// Which table of a dump with several of them
+    pub from: Option<String>,
     /// Country of phone numbers without a code; guessed when missing
     pub region: Option<String>,
     /// Offset of times without a zone
@@ -31,19 +34,29 @@ pub struct Detection {
     /// For every column a few values before and after the filters
     pub examples: Vec<Vec<(String, Option<String>)>>,
     pub sampled: usize,
+    /// Rows of the table, known for dumps that were read to the end
+    pub rows: Option<u64>,
 }
 
-pub fn detect(path: &Path, settings: &Settings) -> Result<Detection> {
+/// One detection for a file, or one for every table of a dump
+pub fn detect(path: &Path, settings: &Settings) -> Result<Vec<Detection>> {
     let driver = match &settings.driver {
         Some(name) => driver::by_name(name)?,
         None => driver::for_file(path)?,
     };
+    match driver.survey {
+        Some(survey) => tables(path, settings, driver, survey(path, &settings.options, settings.sample)?),
+        None if settings.from.is_some() => bail!("the {} driver reads one table, --from-table is for database dumps", driver.name),
+        None => Ok(vec![flat(path, settings, driver)?]),
+    }
+}
+
+/// A file that is one table
+fn flat(path: &Path, settings: &Settings, driver: &Driver) -> Result<Detection> {
     let mut source = (driver.open)(path, &settings.options)?;
     let headers = source.headers().to_vec();
     let options = source.options();
-    let samples = sample(source.as_mut(), headers.len(), settings.sample)?;
-    let sampled = samples.1;
-    let samples = samples.0;
+    let (samples, sampled) = sample(source.as_mut(), headers.len(), settings.sample)?;
 
     let cyrillic = headers.iter().any(|header| has_cyrillic(header)) || samples.iter().flatten().take(2000).any(|value| has_cyrillic(value));
     let region = settings.region.clone().or_else(|| cyrillic.then(|| "RU".to_string()));
@@ -56,9 +69,6 @@ pub fn detect(path: &Path, settings: &Settings) -> Result<Detection> {
         let values = &samples[index];
         let guess = guess(header, values, region.as_deref(), &settings.timezone);
         let name = unique(identifier(header, &format!("column_{}", index + 1)), &mut taken);
-        if let Some(note) = guess.note {
-            notes.push(format!("{name}: {note}"));
-        }
         if guess.semantic == "phone" {
             match (&settings.region, &region) {
                 (None, Some(region)) => notes.push(format!("{name}: phones without a country code are read as {region} ones, change with --region")),
@@ -66,28 +76,173 @@ pub fn detect(path: &Path, settings: &Settings) -> Result<Detection> {
                 _ => {}
             }
         }
-        let chain: Vec<Filter> = guess.filters.iter().map(|spec| Filter::parse(spec)).collect::<Result<_>>()?;
-        examples.push(preview(values, &chain));
-        columns.push(Column {
-            source: header.clone(),
-            index,
-            name,
-            kind: guess.kind,
-            semantic: guess.semantic.to_string(),
-            required: false,
-            filters: guess.filters,
-            on_invalid: guess.on_invalid,
-            skip: false,
-        });
+        let semantic = guess.semantic.to_string();
+        let (column, shown) = column(header, index, name, semantic, guess, values, &mut notes)?;
+        columns.push(column);
+        examples.push(shown);
     }
+
+    let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("import");
+    let table = settings.table.clone().unwrap_or_else(|| identifier(stem, "import").to_ascii_lowercase());
+    let plan = plan(path, settings, driver, options, table, columns, &mut notes)?;
+    Ok(Detection {
+        plan,
+        notes,
+        examples,
+        sampled,
+        rows: None,
+    })
+}
+
+fn tables(path: &Path, settings: &Settings, driver: &Driver, found: Vec<Table>) -> Result<Vec<Detection>> {
+    let full = |table: &Table| {
+        if table.context.is_empty() {
+            table.name.clone()
+        } else {
+            format!("{}.{}", table.context, table.name)
+        }
+    };
+    if found.is_empty() {
+        bail!("there are no tables in {}", path.display());
+    }
+    // Names are given to all tables, so that one picked with --from-table is called as it would be among the others
+    let mut taken = HashSet::new();
+    let names: Vec<String> = found
+        .iter()
+        .map(|table| {
+            let mut name = identifier(&table.name, "table").to_ascii_lowercase();
+            if !table.context.is_empty() && taken.contains(&name) {
+                name = identifier(&full(table), "table").to_ascii_lowercase();
+            }
+            unique(name, &mut taken)
+        })
+        .collect();
+    let all: Vec<String> = found.iter().map(full).collect();
+    let mut picked: Vec<(Table, String)> = found.into_iter().zip(names).collect();
+    if let Some(from) = &settings.from {
+        // The full name wins, the short one has to be the only one
+        let exact = picked.iter().any(|(table, _)| &full(table) == from);
+        picked.retain(|(table, _)| if exact { &full(table) == from } else { &table.name == from });
+        match picked.len() {
+            0 => bail!("there is no table \"{from}\" in the dump, it has: {}", all.join(", ")),
+            1 => {}
+            _ => bail!(
+                "several tables are called \"{from}\", pick one of: {}",
+                picked.iter().map(|(table, _)| full(table)).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+    if settings.table.is_some() && picked.len() > 1 {
+        bail!("--table names one table and the dump has {}: pick one with --from-table", picked.len());
+    }
+    picked
+        .into_iter()
+        .map(|(table, name)| of_table(path, settings, driver, table, settings.table.clone().unwrap_or(name)))
+        .collect()
+}
+
+fn of_table(path: &Path, settings: &Settings, driver: &Driver, table: Table, name: String) -> Result<Detection> {
+    let dialect = table.options.get("dialect").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+    let mut notes = Vec::new();
+    let mut taken = HashSet::new();
+    let mut columns = Vec::new();
+    let mut examples = Vec::new();
+    let mut key = Vec::new();
+
+    for (index, header) in table.headers.iter().enumerate() {
+        let values: Vec<String> = table.sample.iter().filter_map(|record| record[index].clone()).filter(|value| !value.is_empty()).collect();
+        let declared = table.declared[index].as_ref();
+        // A name dc0 takes stays as it is, applications know it
+        let base = if is_name(header) {
+            header.clone()
+        } else {
+            identifier(header, &format!("column_{}", index + 1))
+        };
+        let column_name = unique(base, &mut taken);
+        let (guess, semantic) = match declared {
+            Some(declared) => (declared_guess(declared, &values, &dialect, &settings.timezone), declared.kind.clone()),
+            None => {
+                // No CREATE TABLE in the dump: the type is guessed, the values are still not cleaned
+                let mut guess = guess(header, &values, None, &settings.timezone);
+                guess
+                    .filters
+                    .retain(|spec| ["date", "integer", "number", "boolean"].iter().any(|kind| spec.starts_with(kind)));
+                let semantic = guess.semantic.to_string();
+                (guess, semantic)
+            }
+        };
+        let (mut column, shown) = column(header, index, column_name, semantic, guess, &values, &mut notes)?;
+        if declared.is_some_and(|declared| declared.primary_key) {
+            column.required = !matches!(column.kind, ColumnType::Json | ColumnType::Strings);
+            key.push(column.name.clone());
+        }
+        columns.push(column);
+        examples.push(shown);
+    }
+
+    let kept = columns.len().min(200);
+    if key.iter().any(|name| !columns[..kept].iter().any(|column| &column.name == name)) {
+        key.clear();
+    }
+    let declared = table.declared.iter().any(Option::is_some);
+    if table.rows == 0 {
+        notes.push("the table has no rows, only its columns are made".to_string());
+    } else if key.is_empty() {
+        notes.push("no primary key: rows are told apart by their place in the file, a newer dump adds them all again".to_string());
+    } else {
+        notes.push(format!(
+            "rows are told apart by the primary key ({}); set \"uniqueKey\" to it too if a newer dump should always replace them",
+            key.join(", ")
+        ));
+    }
+    if !declared {
+        notes.push("the dump has no CREATE TABLE for it, types are guessed".to_string());
+    }
+    let mut plan = plan(path, settings, driver, table.options, name, columns, &mut notes)?;
+    plan.target.id_from = key;
+    plan.validate()?;
+    Ok(Detection {
+        plan,
+        notes,
+        examples,
+        sampled: table.sample.len(),
+        rows: Some(table.rows),
+    })
+}
+
+fn is_name(name: &str) -> bool {
+    name.len() <= 63 && name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+type Examples = Vec<(String, Option<String>)>;
+
+fn column(header: &str, index: usize, name: String, semantic: String, guess: Guess, values: &[String], notes: &mut Vec<String>) -> Result<(Column, Examples)> {
+    if let Some(note) = guess.note {
+        notes.push(format!("{name}: {note}"));
+    }
+    let chain: Vec<Filter> = guess.filters.iter().map(|spec| Filter::parse(spec)).collect::<Result<_>>()?;
+    let examples = preview(values, &chain);
+    let column = Column {
+        source: header.to_string(),
+        index,
+        name,
+        kind: guess.kind,
+        semantic,
+        required: false,
+        filters: guess.filters,
+        on_invalid: guess.on_invalid,
+        skip: false,
+    };
+    Ok((column, examples))
+}
+
+fn plan(path: &Path, settings: &Settings, driver: &Driver, options: Options, table: String, mut columns: Vec<Column>, notes: &mut Vec<String>) -> Result<Plan> {
     if columns.len() > 200 {
         notes.push(format!("the file has {} columns, dc0 takes 200 in a table: the rest are skipped", columns.len()));
         for column in &mut columns[200..] {
             column.skip = true;
         }
     }
-
-    let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("import");
     let plan = Plan::new(
         Source {
             driver: driver.name.to_string(),
@@ -96,7 +251,7 @@ pub fn detect(path: &Path, settings: &Settings) -> Result<Detection> {
         },
         Target {
             project: settings.project.clone().unwrap_or_else(|| "imports".to_string()),
-            table: settings.table.clone().unwrap_or_else(|| identifier(stem, "import").to_ascii_lowercase()),
+            table,
             sort_by: Vec::new(),
             unique_key: Vec::new(),
             retention_days: None,
@@ -105,7 +260,92 @@ pub fn detect(path: &Path, settings: &Settings) -> Result<Detection> {
         columns,
     );
     plan.validate()?;
-    Ok(Detection { plan, notes, examples, sampled })
+    Ok(plan)
+}
+
+/// A column whose type the database declares. The sample only has the last word where dc0 cannot hold what the type can.
+fn declared_guess(declared: &Declared, values: &[String], dialect: &str, timezone: &str) -> Guess {
+    let kind = &declared.kind;
+    let arguments = kind.split_once('(').and_then(|(_, tail)| tail.split_once(')')).map_or("", |(arguments, _)| arguments);
+    // `int(10) unsigned` -> `int`, `timestamp(6) without time zone` -> `timestamp without time zone`
+    let mut depth = 0;
+    let plain: String = kind
+        .chars()
+        .filter(|&c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth == 0 && c != ')'
+        })
+        .collect();
+    let base = plain
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "unsigned" | "signed" | "zerofill"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let as_is = |kind: ColumnType, filters: Vec<String>, on_invalid| Guess {
+        kind,
+        semantic: "declared",
+        filters,
+        on_invalid,
+        note: None,
+    };
+    let text = |note: Option<String>| Guess {
+        note,
+        ..as_is(ColumnType::String, Vec::new(), OnInvalid::Reject)
+    };
+    let typed = |kind: ColumnType, filters: Vec<String>, on_invalid, fits: &dyn Fn(&str) -> bool| {
+        let unfit = values.iter().filter(|value| !fits(value)).count();
+        if unfit as f64 > values.len() as f64 * (1.0 - TYPED) {
+            let name = serde_json::to_value(kind).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default();
+            text(Some(format!("declared {base}, but {unfit} of the values are not a dc0 {name}: kept as text")))
+        } else {
+            as_is(kind, filters, on_invalid)
+        }
+    };
+    let flag = |value: &str| filters::boolean(value).is_some();
+    let integer = |value: &str| value.parse::<i64>().is_ok();
+    // A float holds 15 digits for sure
+    let number = |value: &str| {
+        let digits = value
+            .split(['e', 'E'])
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(char::is_ascii_digit)
+            .skip_while(|&c| c == '0')
+            .count();
+        digits <= 15 && value.parse::<f64>().is_ok_and(f64::is_finite)
+    };
+    let zero_or_one = values.iter().all(|value| value == "0" || value == "1");
+
+    match base.as_str() {
+        "boolean" | "bool" => typed(ColumnType::Boolean, Vec::new(), OnInvalid::Reject, &flag),
+        "tinyint" if arguments == "1" && zero_or_one => as_is(ColumnType::Boolean, Vec::new(), OnInvalid::Reject),
+        "bit" if (arguments.is_empty() || arguments == "1") && zero_or_one => as_is(ColumnType::Boolean, Vec::new(), OnInvalid::Reject),
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "serial" | "bigserial" | "smallserial" | "int2" | "int4" | "int8" | "year" => {
+            typed(ColumnType::Integer, Vec::new(), OnInvalid::Reject, &integer)
+        }
+        "decimal" | "numeric" | "number" | "float" | "double" | "double precision" | "real" | "float4" | "float8" => {
+            typed(ColumnType::Number, Vec::new(), OnInvalid::Reject, &number)
+        }
+        "date" | "datetime" | "datetime2" | "smalldatetime" | "datetimeoffset" | "timestamp" | "timestamptz" | "timestamp without time zone" | "timestamp with time zone" => {
+            // Adminer exports TIMESTAMP of MySQL in UTC, other times have no zone or carry their own
+            let zone = if dialect == "mysql" && base == "timestamp" { "+00:00" } else { timezone };
+            let spec = if base == "date" { "date:dmy".to_string() } else { format!("date:dmy:{zone}") };
+            let date = |value: &str| filters::to_iso(value, DateOrder::DayFirst, 0).is_ok();
+            // `0000-00-00` of MySQL is no date at all
+            let mut guess = typed(ColumnType::Datetime, vec![spec], OnInvalid::Null, &|value| date(value) || value.starts_with("0000-00-00"));
+            let left_out = values.iter().filter(|value| !date(value)).count();
+            if guess.kind == ColumnType::Datetime && left_out > 0 {
+                guess.note = Some(format!("{left_out} of the values are not dates dc0 takes (such as 0000-00-00): they are left out"));
+            }
+            guess
+        }
+        "json" | "jsonb" => typed(ColumnType::Json, Vec::new(), OnInvalid::Null, &|value| {
+            serde_json::from_str::<serde_json::Value>(value).is_ok()
+        }),
+        _ => text(None),
+    }
 }
 
 /// Values that are there, column by column, and how many records were looked at
@@ -115,8 +355,8 @@ fn sample(source: &mut dyn RecordSource, width: usize, limit: usize) -> Result<(
     let mut count = 0;
     while count < limit && source.next_record(&mut record)? {
         count += 1;
-        for (column, value) in columns.iter_mut().zip(&record) {
-            if !filters::is_null(value) {
+        for (column, value) in columns.iter_mut().zip(record.iter().map(Option::as_deref)) {
+            if let Some(value) = value.filter(|value| !filters::is_null(value)) {
                 column.push(value.trim().to_string());
             }
         }
@@ -388,6 +628,32 @@ mod tests {
         assert_eq!(check("items", &["1", "0"]).0, ColumnType::Integer);
         assert_eq!(check("subscribed", &["да", "нет"]).0, ColumnType::Boolean);
         assert_eq!(check("payload", &["{\"a\":1}"]).0, ColumnType::Json);
+    }
+
+    #[test]
+    fn declared_types() {
+        let check = |kind: &str, values: &[&str]| {
+            let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+            let declared = Declared {
+                kind: kind.to_string(),
+                primary_key: false,
+            };
+            let guess = declared_guess(&declared, &values, "mysql", "+03:00");
+            (guess.kind, guess.filters.join(" "))
+        };
+        assert_eq!(check("tinyint(1)", &["1", "0"]).0, ColumnType::Boolean);
+        assert_eq!(check("tinyint(1)", &["2", "0"]).0, ColumnType::Integer);
+        assert_eq!(check("bigint(20) unsigned", &["1"]).0, ColumnType::Integer);
+        assert_eq!(check("bigint(20) unsigned", &["18446744073709551615"]).0, ColumnType::String);
+        assert_eq!(check("decimal(10,2)", &["12.50"]).0, ColumnType::Number);
+        assert_eq!(check("decimal(30,18)", &["0.123456789012345678"]).0, ColumnType::String);
+        assert_eq!(check("varchar(20)", &["12"]), (ColumnType::String, String::new()));
+        assert_eq!(check("timestamp", &[]), (ColumnType::Datetime, "date:dmy:+00:00".to_string()));
+        assert_eq!(check("datetime(6)", &["0000-00-00 00:00:00"]), (ColumnType::Datetime, "date:dmy:+03:00".to_string()));
+        assert_eq!(check("timestamp(6) with time zone", &["2024-01-02 10:00:00.5+03"]).0, ColumnType::Datetime);
+        assert_eq!(check("date", &["infinity"]).0, ColumnType::String);
+        assert_eq!(check("integer[]", &["{1,2}"]).0, ColumnType::String);
+        assert_eq!(check("jsonb", &["{\"a\":1}"]).0, ColumnType::Json);
     }
 
     #[test]

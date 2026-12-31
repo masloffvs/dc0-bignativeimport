@@ -1,6 +1,7 @@
 //! A record of the file into a dc0 row. dc0 refuses a whole request for one bad row, so everything it checks
 //! (apps/server/src/projects/rows.ts) is checked here first.
 
+use crate::driver;
 use crate::filters::Filter;
 use crate::plan::{Column, ColumnType, OnInvalid, Plan};
 use anyhow::{Result, anyhow};
@@ -21,6 +22,8 @@ pub struct Converter {
     /// Tells apart the `_id`s of different files and tables
     seed: Vec<u8>,
     id_from: Vec<String>,
+    /// An empty text is a value of its own, the driver says what is missing
+    explicit_nulls: bool,
 }
 
 pub struct Row {
@@ -59,6 +62,7 @@ impl Converter {
             width: headers.len(),
             seed,
             id_from,
+            explicit_nulls: driver::by_name(&plan.source.driver)?.explicit_nulls,
         })
     }
 
@@ -67,14 +71,15 @@ impl Converter {
     }
 
     /// `number` is the position of the record in the file, from 0. An error says why the row cannot be imported.
-    pub fn convert(&self, number: u64, record: &[String]) -> Result<Row, String> {
-        if record.len() > self.width && record[self.width..].iter().any(|value| !value.trim().is_empty()) || record.len() < self.width {
+    pub fn convert(&self, number: u64, record: &[Option<String>]) -> Result<Row, String> {
+        let filled = |value: &Option<String>| value.as_deref().is_some_and(|value| !value.trim().is_empty());
+        if record.len() > self.width && record[self.width..].iter().any(filled) || record.len() < self.width {
             return Err(format!("expected {} fields, got {}", self.width, record.len()));
         }
         let mut values = Map::new();
         let mut warnings = Vec::new();
         for (position, Prepared { column, filters }) in self.columns.iter().enumerate() {
-            let mut value = Some(record[column.index].clone());
+            let mut value = record[column.index].clone();
             let mut problem = None;
             for filter in filters {
                 let Some(current) = value.take() else { break };
@@ -89,7 +94,8 @@ impl Converter {
                 }
             }
             let mut json = None;
-            if let Some(value) = value.filter(|value| !value.is_empty()) {
+            let empty_is_value = self.explicit_nulls && column.kind == ColumnType::String;
+            if let Some(value) = value.filter(|value| empty_is_value || !value.is_empty()) {
                 match typed(column.kind, &value) {
                     Ok(value) => json = Some(value),
                     Err(error) => problem = Some(error),
@@ -179,6 +185,10 @@ mod tests {
     use crate::plan::{Source, Target};
 
     fn converter(kind: ColumnType, filters: &[&str], on_invalid: OnInvalid, required: bool) -> Converter {
+        converter_of("csv", kind, filters, on_invalid, required)
+    }
+
+    fn converter_of(driver: &str, kind: ColumnType, filters: &[&str], on_invalid: OnInvalid, required: bool) -> Converter {
         let column = Column {
             source: "a".into(),
             index: 0,
@@ -192,7 +202,7 @@ mod tests {
         };
         let plan = Plan::new(
             Source {
-                driver: "csv".into(),
+                driver: driver.into(),
                 path: "x.csv".into(),
                 options: Default::default(),
             },
@@ -210,7 +220,7 @@ mod tests {
     }
 
     fn value(converter: &Converter, text: &str) -> Result<Option<Value>, String> {
-        converter.convert(0, &[text.to_string()]).map(|row| row.values.get("a").cloned())
+        converter.convert(0, &[Some(text.to_string())]).map(|row| row.values.get("a").cloned())
     }
 
     #[test]
@@ -226,11 +236,21 @@ mod tests {
     #[test]
     fn ids_are_stable() {
         let converter = converter(ColumnType::String, &[], OnInvalid::Reject, true);
-        let id = |number| converter.convert(number, &["x".to_string()]).unwrap().values["_id"].clone();
+        let text = |value: &str| Some(value.to_string());
+        let id = |number| converter.convert(number, &[text("x")]).unwrap().values["_id"].clone();
         assert_eq!(id(1), id(1));
         assert_ne!(id(1), id(2));
-        assert!(converter.convert(0, &["x".to_string(), "extra".to_string()]).is_err());
-        assert!(converter.convert(0, &["".to_string()]).is_err());
+        assert!(converter.convert(0, &[text("x"), text("extra")]).is_err());
+        assert!(converter.convert(0, &[text("")]).is_err());
+    }
+
+    #[test]
+    fn a_database_tells_empty_from_missing() {
+        let text = converter_of("adminer", ColumnType::String, &[], OnInvalid::Reject, true);
+        assert_eq!(value(&text, ""), Ok(Some(Value::from(""))));
+        assert_eq!(text.convert(0, &[None]).map(|row| row.values), Err("a: is required".to_string()));
+        let number = converter_of("adminer", ColumnType::Integer, &[], OnInvalid::Reject, true);
+        assert!(value(&number, "").is_err());
     }
 
     #[test]

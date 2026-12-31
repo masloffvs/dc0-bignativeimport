@@ -83,11 +83,11 @@ pub fn identifier(value: &str, fallback: &str) -> String {
     name
 }
 
-/// Adds `_2`, `_3`... until the name is free
+/// Adds `_2`, `_3`... until the name is free; names that differ only by case are the same one
 pub fn unique(name: String, taken: &mut std::collections::HashSet<String>) -> String {
     let mut candidate = name.clone();
     for number in 2.. {
-        if taken.insert(candidate.clone()) {
+        if taken.insert(candidate.to_ascii_lowercase()) {
             break;
         }
         let suffix = format!("_{number}");

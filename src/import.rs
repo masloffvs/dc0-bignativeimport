@@ -44,6 +44,8 @@ pub struct Settings {
     /// Where the position is kept; none for a dry run
     pub state: Option<PathBuf>,
     pub restart: bool,
+    /// Leave a finished import be instead of failing, for a run of several plans
+    pub skip_completed: bool,
     pub quiet: bool,
 }
 
@@ -53,6 +55,8 @@ pub struct Summary {
     pub skipped: u64,
     pub imported: u64,
     pub rejected: u64,
+    /// Nothing was done: an earlier run had finished
+    pub completed_before: bool,
     /// Column name and how many of its values were dropped or left as they were
     pub warnings: Vec<(String, u64)>,
 }
@@ -89,14 +93,14 @@ struct Job {
     index: u64,
     /// Number of the first record in the file, from 0
     first: u64,
-    records: Vec<Vec<String>>,
+    records: Vec<Vec<Option<String>>>,
     bytes_read: u64,
 }
 
 struct Reject {
     number: u64,
     reason: String,
-    record: Vec<String>,
+    record: Vec<Option<String>>,
 }
 
 struct Done {
@@ -121,6 +125,12 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
             let state: State = serde_json::from_slice(&std::fs::read(file)?).with_context(|| format!("{} is damaged, use --restart", file.display()))?;
             if state.file != fingerprint || state.plan != plan_hash {
                 bail!("the file or the plan changed since the interrupted import; run with --restart to start over");
+            }
+            if state.completed && settings.skip_completed {
+                return Ok(Summary {
+                    completed_before: true,
+                    ..Default::default()
+                });
             }
             if state.completed {
                 bail!("this file is already imported ({} rows); run with --restart to send it again", state.imported);
@@ -248,7 +258,7 @@ fn read(source: &mut dyn RecordSource, start: u64, batch_size: usize, jobs: Sync
             if number <= start {
                 continue;
             }
-            bytes += record.iter().map(String::len).sum::<usize>();
+            bytes += record.iter().flatten().map(String::len).sum::<usize>();
             records.push(std::mem::take(&mut record));
         }
         // Long rows make a batch smaller: what waits in memory is bounded by bytes too
@@ -472,7 +482,11 @@ impl Rejects {
         }
         if let Some(writer) = &mut self.writer {
             let number = (reject.number + 1).to_string();
-            writer.write_record([number.as_str(), reject.reason.as_str()].into_iter().chain(reject.record.iter().map(String::as_str)))?;
+            writer.write_record(
+                [number.as_str(), reject.reason.as_str()]
+                    .into_iter()
+                    .chain(reject.record.iter().map(|value| value.as_deref().unwrap_or("NULL"))),
+            )?;
         }
         Ok(())
     }

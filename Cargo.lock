@@ -119,6 +119,7 @@ dependencies = [
  "csv",
  "encoding_rs",
  "encoding_rs_io",
+ "flate2",
  "indicatif",
  "phonenumber",
  "rpassword",

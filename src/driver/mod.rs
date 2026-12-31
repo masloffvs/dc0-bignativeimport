@@ -2,6 +2,7 @@
 //!
 //! A new one: its file next to `csv.rs` and a line in [`DRIVERS`].
 
+mod adminer;
 mod csv;
 
 use anyhow::{Result, bail};
@@ -14,21 +15,52 @@ pub type Options = Map<String, Value>;
 pub trait RecordSource: Send {
     /// Names of the columns, `column_N` where the file has none
     fn headers(&self) -> &[String];
-    /// Fills `record`, returns false at the end of the file
-    fn next_record(&mut self, record: &mut Vec<String>) -> Result<bool>;
+    /// Fills `record`, returns false at the end of the file. None is a value the file says is missing.
+    fn next_record(&mut self, record: &mut Vec<Option<String>>) -> Result<bool>;
     /// How far into the file we are, for the progress bar
     fn bytes_read(&self) -> u64;
     /// The settings the file was opened with, detected ones included
     fn options(&self) -> Options;
 }
 
+/// What a database says about one of its columns
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Declared {
+    /// The type in lower case, as the database writes it: `int(10) unsigned`, `timestamp without time zone`
+    pub kind: String,
+    pub primary_key: bool,
+}
+
+/// One table of a file that holds several of them
+pub struct Table {
+    /// The database or schema the file puts it in, empty when it does not say
+    pub context: String,
+    pub name: String,
+    /// The options that open exactly this table
+    pub options: Options,
+    pub headers: Vec<String>,
+    /// For every header, what the file says about the column
+    pub declared: Vec<Option<Declared>>,
+    /// The first records
+    pub sample: Vec<Vec<Option<String>>>,
+    /// How many records the table has
+    pub rows: u64,
+}
+
+/// The file, the options and how many records of every table to keep
+type Survey = fn(&Path, &Options, usize) -> Result<Vec<Table>>;
+
 pub struct Driver {
     pub name: &'static str,
     pub extensions: &'static [&'static str],
+    /// The file tells a missing value from an empty text
+    pub explicit_nulls: bool,
     pub open: fn(&Path, &Options) -> Result<Box<dyn RecordSource>>,
+    /// Only for files with several tables: all of them with their first records, in one pass
+    pub survey: Option<Survey>,
 }
 
-pub const DRIVERS: &[Driver] = &[csv::DRIVER];
+pub const DRIVERS: &[Driver] = &[csv::DRIVER, adminer::DRIVER];
 
 pub fn by_name(name: &str) -> Result<&'static Driver> {
     match DRIVERS.iter().find(|driver| driver.name == name) {
@@ -38,10 +70,11 @@ pub fn by_name(name: &str) -> Result<&'static Driver> {
 }
 
 pub fn for_file(path: &Path) -> Result<&'static Driver> {
-    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
-    match DRIVERS.iter().find(|driver| driver.extensions.contains(&extension.as_str())) {
+    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let fits = |extension: &&str| name.strip_suffix(extension).is_some_and(|stem| stem.ends_with('.'));
+    match DRIVERS.iter().find(|driver| driver.extensions.iter().any(fits)) {
         Some(driver) => Ok(driver),
-        None => bail!("no driver for \".{extension}\" files, pick one with --driver: {}", names()),
+        None => bail!("no driver for the file \"{name}\", pick one with --driver: {}", names()),
     }
 }
 

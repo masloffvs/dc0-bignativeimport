@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const DRIVER: Driver = Driver {
     name: "csv",
     extensions: &["csv", "tsv", "txt", "psv"],
+    explicit_nulls: false,
     open,
+    survey: None,
 };
 
 const HEAD_BYTES: u64 = 1024 * 1024;
@@ -108,12 +110,12 @@ impl RecordSource for CsvSource {
         &self.headers
     }
 
-    fn next_record(&mut self, record: &mut Vec<String>) -> Result<bool> {
+    fn next_record(&mut self, record: &mut Vec<Option<String>>) -> Result<bool> {
         if !self.reader.read_record(&mut self.record)? {
             return Ok(false);
         }
         record.clear();
-        record.extend(self.record.iter().map(str::to_string));
+        record.extend(self.record.iter().map(|value| Some(value.to_string())));
         Ok(true)
     }
 

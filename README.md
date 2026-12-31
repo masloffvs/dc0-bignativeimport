@@ -7,7 +7,7 @@ column holds, writes the dc0 schema, cleans the values and sends the rows.
 file -> driver -> detector -> plan (you can edit it) -> filters -> dc0
 ```
 
-The first driver reads CSV and its relatives.
+It reads CSV and its relatives, and [SQL dumps of Adminer](#sql-dumps-of-adminer).
 
 ## Install
 
@@ -44,6 +44,48 @@ Instead of step 2 you can upload `contacts.schema.json` with **Import from JSON*
 | `DC0_KEY` | `--key` |
 | `DC0_USER` | `--user` |
 | `DC0_PASSWORD` | the password prompt of `apply` |
+
+## SQL dumps of Adminer
+
+A file ending in `.sql` or `.sql.gz` is read as a dump that Adminer exported in the SQL format: from MySQL, MariaDB,
+PostgreSQL or SQLite, gzipped or not (MS SQL is read too, but is the least tried). Dumps of other tools are not a goal:
+`COPY` of `pg_dump`, for one, is refused.
+
+```sh
+# A plan and a schema file for every table: shop.users.plan.json, shop.orders.plan.json, ...
+bignativeimport plan shop.sql.gz --project shop
+
+# Both take all the plans at once; apply shows the whole change and asks once
+bignativeimport apply shop.users.plan.json shop.orders.plan.json --server http://192.168.1.10 --user admin
+DC0_KEY=dc0_... bignativeimport import shop.users.plan.json shop.orders.plan.json --server http://192.168.1.10
+```
+
+In PowerShell `(Get-ChildItem shop.*.plan.json)` stands for the list of plans, in a shell `shop.*.plan.json`.
+`--from-table users` (or `public.users`) plans one table only.
+
+The database already says what its columns are, so nothing is guessed and **no value is cleaned**: text stays exactly
+as it is, an empty string stays a value and only `NULL` is missing. Add filters such as `email` or `phone:RU` to a plan
+if you want cleaning.
+
+| Column in the database | dc0 type |
+| --- | --- |
+| `boolean`, `bit(1)`, `tinyint(1)` holding only 0 and 1 | `boolean` |
+| integers, `year` | `integer` |
+| `decimal`, `numeric`, `float`, `double`, `real` | `number` |
+| `date`, `datetime`, `timestamp` | `datetime` |
+| `json`, `jsonb`, MariaDB `longtext` checked by `json_valid` | `json` |
+| everything else: text, `uuid`, `enum`, `time`, arrays, shapes (WKT) | `string` |
+
+- A type dc0 cannot hold the values of becomes `string`, with a note: a `bigint unsigned` above 2^63, a `decimal` with
+  more than 15 digits, `infinity` in a date.
+- A date such as `0000-00-00` is left out of its row, as is a JSON `null`. The import counts them.
+- Binary values are written in hex.
+- Times without a zone get `--timezone`; `TIMESTAMP` of MySQL is in UTC in a dump.
+- The primary key becomes `idFrom` and its columns `required`: a newer dump gives the same rows the same `_id` (see
+  "Running it again"). Put it into `uniqueKey` too, before `apply`, if a newer dump should always replace rows.
+- A table keeps the names of its columns where dc0 takes them (`userName` stays). Views, triggers, routines, indexes
+  and foreign keys are not imported. A table without rows is created empty.
+- A dump without `CREATE TABLE` (data only) has its types guessed from the values.
 
 ## What is detected
 
@@ -114,7 +156,7 @@ Detection is a guess. Read the plan before you import.
 
 ## Big files
 
-- The file is read as a stream, memory does not grow with it.
+- The file is read as a stream, memory does not grow with it. A dump is read once more for every table imported.
 - Rows are sent in batches (`--batch-size`, up to 10,000 rows and 8 MB) by several connections (`--jobs`).
 - A server that is busy or restarting is retried with growing pauses.
 
@@ -135,8 +177,9 @@ Set `idFrom` to columns that identify a row, or `uniqueKey`, to update rows from
 
 ## Adding a driver or a filter
 
-- **Driver**: a file in `src/driver` that implements `RecordSource`, and a line in `DRIVERS` (`src/driver/mod.rs`). It only
-  turns a file into records of strings.
+- **Driver**: a file or folder in `src/driver` that implements `RecordSource`, and a line in `DRIVERS`
+  (`src/driver/mod.rs`). It only turns a file into records of strings, a missing value being none. A driver of files
+  with several tables also has a `survey`.
 - **Filter**: a function in `src/filters`, a variant and its name in `Filter` (`src/filters/mod.rs`). Teach the detector
   when to use it in `src/detect.rs`.
 

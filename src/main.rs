@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 /// Imports large local files into dc0: detects the schema, cleans the values, sends the rows.
 ///
-/// The usual way: `plan` a file, look at the plan, `apply` it to dc0, `import` it.
+/// The usual way: `plan` a file, look at the plan, `apply` it to dc0, `import` it. A database dump gets a plan for every
+/// table; `apply` and `import` take them all at once.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -23,11 +24,11 @@ struct Cli {
 enum Command {
     /// Show what was detected in a file, without writing anything
     Inspect(Detect),
-    /// Write the import plan and the dc0 schema file
+    /// Write the import plan and the dc0 schema file, for a dump one of each per table
     Plan {
         #[command(flatten)]
         detect: Detect,
-        /// Where to write the plan [default: <file>.plan.json]
+        /// Where to write the plan of one table [default: <file>.plan.json, <file>.<table>.plan.json for several]
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Overwrite an existing plan
@@ -41,9 +42,10 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
-    /// Create the project, table and columns of a plan in dc0 (asks for your login)
+    /// Create the project, tables and columns of plans in dc0 (asks for your login)
     Apply {
-        plan: PathBuf,
+        #[arg(required = true)]
+        plans: Vec<PathBuf>,
         /// Address of dc0, such as http://192.168.1.10
         #[arg(long, env = "DC0_SERVER")]
         server: String,
@@ -56,7 +58,9 @@ enum Command {
     },
     /// Clean the rows of a file and send them to dc0
     Import {
-        plan: PathBuf,
+        /// Imported one after another; the ones that are done are passed over when the command is run again
+        #[arg(required = true)]
+        plans: Vec<PathBuf>,
         /// Import this file instead of the one named in the plan
         #[arg(long)]
         file: Option<PathBuf>,
@@ -111,9 +115,12 @@ struct Detect {
     /// dc0 project [default: imports]
     #[arg(long)]
     project: Option<String>,
-    /// dc0 table [default: from the file name]
+    /// dc0 table [default: from the file name or the table of the dump]
     #[arg(long)]
     table: Option<String>,
+    /// Dump: only this table of it, as `name` or `schema.name` [default: all]
+    #[arg(long)]
+    from_table: Option<String>,
     /// Country of phone numbers without a code, such as RU or US [default: RU for Cyrillic data]
     #[arg(long)]
     region: Option<String>,
@@ -126,7 +133,7 @@ struct Detect {
 }
 
 impl Detect {
-    fn run(&self) -> Result<Detection> {
+    fn run(&self) -> Result<Vec<Detection>> {
         let mut options = Options::new();
         if let Some(delimiter) = &self.delimiter {
             options.insert("delimiter".into(), json!(delimiter));
@@ -145,6 +152,7 @@ impl Detect {
                 options,
                 project: self.project.clone(),
                 table: self.table.clone(),
+                from: self.from_table.clone(),
                 region: self.region.as_ref().map(|region| region.to_ascii_uppercase()),
                 timezone: self.timezone.clone(),
                 sample: self.sample,
@@ -162,28 +170,23 @@ fn main() {
 
 fn run(command: Command) -> Result<()> {
     match command {
-        Command::Inspect(detect) => describe(&detect.run()?),
-        Command::Plan { detect, out, force } => {
-            let out = out.unwrap_or_else(|| sibling(&detect.file, "plan.json"));
-            if out.exists() && !force {
-                bail!("{} already exists; use --force to overwrite it, or --out", out.display());
+        Command::Inspect(detect) => {
+            for (number, detection) in detect.run()?.iter().enumerate() {
+                if number > 0 {
+                    println!();
+                }
+                describe(detection);
             }
-            let detection = detect.run()?;
-            describe(&detection);
-            detection.plan.save(&out)?;
-            let schema = schema_path(&out);
-            write_json(&schema, &detection.plan.manifest())?;
-            println!("\nPlan:   {}\nSchema: {}", out.display(), schema.display());
-            println!("Check the plan, then: apply {0} --server <url> --user <name>, and import {0}", out.display());
         }
+        Command::Plan { detect, out, force } => write_plans(&detect, out, force)?,
         Command::Schema { plan, out } => {
             let out = out.unwrap_or_else(|| schema_path(&plan));
             write_json(&out, &Plan::load(&plan)?.manifest())?;
             println!("Schema: {}", out.display());
         }
-        Command::Apply { plan, server, user, yes } => apply(&Plan::load(&plan)?, &server, &user, yes)?,
+        Command::Apply { plans, server, user, yes } => apply(&load(&plans)?, &server, &user, yes)?,
         Command::Import {
-            plan: plan_path,
+            plans,
             file,
             server,
             key,
@@ -195,53 +198,118 @@ fn run(command: Command) -> Result<()> {
             restart,
             quiet,
         } => {
-            let plan = Plan::load(&plan_path)?;
-            let file = file.unwrap_or_else(|| PathBuf::from(&plan.source.path));
-            if !file.exists() {
-                bail!("{} is not there; give the file with --file", file.display());
+            let several = plans.len() > 1;
+            if several && preview.is_some() {
+                bail!("--preview takes one plan");
             }
             if actor.is_empty() || actor.len() > 128 || !actor.bytes().all(|byte| byte.is_ascii_graphic()) {
                 bail!("--actor takes 1 to 128 visible ASCII characters without spaces");
             }
-            let destination = match (dry_run, server, key) {
-                (true, ..) => Destination::DryRun(preview),
-                (false, Some(server), Some(key)) => Destination::Server {
-                    client: Client::new(&server)?,
-                    key,
-                    actor,
-                },
-                _ => bail!("--server and --key are needed"),
-            };
-            let rejects = sibling(&plan_path, if dry_run { "dry-run.rejects.csv" } else { "rejects.csv" });
-            let settings = import::Settings {
-                destination,
-                batch_size,
-                jobs,
-                rejects: rejects.clone(),
-                state: (!dry_run).then(|| sibling(&plan_path, "state.json")),
-                restart,
-                quiet: quiet || !std::io::stderr().is_terminal(),
-            };
-            let summary = import::run(&plan, &file, &settings)?;
-            if summary.skipped > 0 {
-                println!("Continued after {} records of the earlier run", summary.skipped);
-            }
-            println!("{}: {} rows", if dry_run { "Ready to import" } else { "Imported" }, summary.imported);
-            for (column, count) in &summary.warnings {
-                println!("  {column}: {count} value(s) did not pass the filters and were kept or left out");
-            }
-            if summary.rejected > 0 {
-                println!("Rejected: {} rows, see {}", summary.rejected, rejects.display());
+            for (plan_path, plan) in plans.iter().zip(load(&plans)?) {
+                let file = file.clone().unwrap_or_else(|| PathBuf::from(&plan.source.path));
+                if !file.exists() {
+                    bail!("{} is not there; give the file with --file", file.display());
+                }
+                let destination = match (dry_run, &server, &key) {
+                    (true, ..) => Destination::DryRun(preview.clone()),
+                    (false, Some(server), Some(key)) => Destination::Server {
+                        client: Client::new(server)?,
+                        key: key.clone(),
+                        actor: actor.clone(),
+                    },
+                    _ => bail!("--server and --key are needed"),
+                };
+                let rejects = sibling(plan_path, if dry_run { "dry-run.rejects.csv" } else { "rejects.csv" });
+                let settings = import::Settings {
+                    destination,
+                    batch_size,
+                    jobs,
+                    rejects: rejects.clone(),
+                    state: (!dry_run).then(|| sibling(plan_path, "state.json")),
+                    restart,
+                    skip_completed: several,
+                    quiet: quiet || !std::io::stderr().is_terminal(),
+                };
+                if several {
+                    println!("{}:", plan.target.table);
+                }
+                let summary = import::run(&plan, &file, &settings)?;
+                if summary.completed_before {
+                    println!("Imported by an earlier run");
+                    continue;
+                }
+                if summary.skipped > 0 {
+                    println!("Continued after {} records of the earlier run", summary.skipped);
+                }
+                println!("{}: {} rows", if dry_run { "Ready to import" } else { "Imported" }, summary.imported);
+                for (column, count) in &summary.warnings {
+                    println!("  {column}: {count} value(s) did not pass the filters and were kept or left out");
+                }
+                if summary.rejected > 0 {
+                    println!("Rejected: {} rows, see {}", summary.rejected, rejects.display());
+                }
             }
         }
     }
     Ok(())
 }
 
+fn load(paths: &[PathBuf]) -> Result<Vec<Plan>> {
+    paths.iter().map(|path| Plan::load(path)).collect()
+}
+
+fn write_plans(detect: &Detect, out: Option<PathBuf>, force: bool) -> Result<()> {
+    let detections = detect.run()?;
+    let several = detections.len() > 1;
+    if several && out.is_some() {
+        bail!("--out names one plan and the dump has {} tables: pick one with --from-table", detections.len());
+    }
+    let paths: Vec<PathBuf> = detections
+        .iter()
+        .map(|detection| {
+            let suffix = if several {
+                format!("{}.plan.json", detection.plan.target.table)
+            } else {
+                "plan.json".to_string()
+            };
+            out.clone().unwrap_or_else(|| sibling(&detect.file, &suffix))
+        })
+        .collect();
+    // All or nothing: a plan that was edited must not be lost halfway
+    if let Some(path) = paths.iter().find(|path| path.exists() && !force) {
+        bail!("{} already exists; use --force to overwrite it, or --out", path.display());
+    }
+    for (number, (detection, path)) in detections.iter().zip(&paths).enumerate() {
+        if number > 0 {
+            println!();
+        }
+        describe(detection);
+        detection.plan.save(path)?;
+        let schema = schema_path(path);
+        write_json(&schema, &detection.plan.manifest())?;
+        println!("\nPlan:   {}\nSchema: {}", path.display(), schema.display());
+    }
+    let list: Vec<String> = paths.iter().map(|path| argument(&path.display().to_string())).collect();
+    let list = list.join(" ");
+    println!("\nCheck the plan{}, then:", if several { "s" } else { "" });
+    println!("  apply {list} --server <url> --user <name>");
+    println!("  import {list} --server <url>");
+    Ok(())
+}
+
+/// Quoted if a shell would split it
+fn argument(path: &str) -> String {
+    if path.contains(' ') { format!("\"{path}\"") } else { path.to_string() }
+}
+
 /// `data.csv` or `data.plan.json` -> `data.<suffix>` in the same folder
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("import");
-    let stem = name.strip_suffix(".plan.json").or_else(|| name.rsplit_once('.').map(|(stem, _)| stem)).unwrap_or(name);
+    let stem = name
+        .strip_suffix(".plan.json")
+        .or_else(|| name.strip_suffix(".sql.gz"))
+        .or_else(|| name.rsplit_once('.').map(|(stem, _)| stem))
+        .unwrap_or(name);
     path.with_file_name(format!("{stem}.{suffix}"))
 }
 
@@ -266,8 +334,9 @@ fn describe(detection: &Detection) {
         .map(|(name, value)| format!("{name}={}", value.as_str().map_or_else(|| value.to_string(), str::to_string)))
         .collect::<Vec<_>>();
     println!("{} ({} driver: {})", source.path, source.driver, options.join(", "));
+    let rows = detection.rows.map_or_else(String::new, |rows| format!(" of {rows}"));
     println!(
-        "Looked at {} records. Target: project \"{}\", table \"{}\"\n",
+        "Looked at {}{rows} records. Target: project \"{}\", table \"{}\"\n",
         detection.sampled, target.project, target.table
     );
     for (column, examples) in columns.iter().zip(&detection.examples) {
@@ -276,7 +345,12 @@ fn describe(detection: &Detection) {
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_default();
         println!("{} <- \"{}\"{}", column.name, short(&column.source), if column.skip { " (skipped)" } else { "" });
-        println!("    {kind}, {}; filters: {}", column.semantic, column.filters.join(" "));
+        let filters = if column.filters.is_empty() {
+            String::new()
+        } else {
+            format!("; filters: {}", column.filters.join(" "))
+        };
+        println!("    {kind}, {}{filters}", column.semantic);
         for (before, after) in examples {
             match after {
                 Some(after) if after == before => println!("      {}", short(before)),
@@ -293,7 +367,27 @@ fn describe(detection: &Detection) {
     }
 }
 
-fn apply(plan: &Plan, server: &str, user: &str, yes: bool) -> Result<()> {
+/// The limit of a dc0 schema file
+const MANIFEST_TABLES: usize = 50;
+
+/// One schema file for every project of the plans
+fn manifests(plans: &[Plan]) -> Vec<Value> {
+    let mut projects: Vec<(&str, Vec<Value>)> = Vec::new();
+    for plan in plans {
+        let project = plan.target.project.trim();
+        let table = plan.manifest()["tables"][0].take();
+        match projects.iter_mut().find(|(name, tables)| *name == project && tables.len() < MANIFEST_TABLES) {
+            Some((_, tables)) => tables.push(table),
+            None => projects.push((project, vec![table])),
+        }
+    }
+    projects
+        .into_iter()
+        .map(|(project, tables)| json!({ "dc0": 1, "project": project, "tables": tables }))
+        .collect()
+}
+
+fn apply(plans: &[Plan], server: &str, user: &str, yes: bool) -> Result<()> {
     let client = Client::new(server)?;
     if server.starts_with("http://") {
         eprintln!("warning: the address is not https, the password travels in the open");
@@ -303,20 +397,59 @@ fn apply(plan: &Plan, server: &str, user: &str, yes: bool) -> Result<()> {
         Err(_) => rpassword::prompt_password(format!("Password of {user}: ")).context("cannot read the password; set DC0_PASSWORD")?,
     };
     let cookie = client.sign_in(user, &password)?;
-    let result = apply_signed_in(plan, &client, &cookie, yes);
+    let result = apply_signed_in(&manifests(plans), &client, &cookie, yes);
     client.sign_out(&cookie);
     result
 }
 
-fn apply_signed_in(plan: &Plan, client: &Client, cookie: &str, yes: bool) -> Result<()> {
-    let manifest = plan.manifest();
-    let preview = client.setup("/api/setup/preview", cookie, &manifest)?;
+fn apply_signed_in(manifests: &[Value], client: &Client, cookie: &str, yes: bool) -> Result<()> {
+    let mut changed = Vec::new();
+    for manifest in manifests {
+        if preview(manifest, client, cookie)? > 0 {
+            changed.push(manifest);
+        }
+    }
+    if changed.is_empty() {
+        println!("  everything is already there");
+        return Ok(());
+    }
+    if !yes {
+        print!("Apply? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            bail!("nothing was changed");
+        }
+    }
+    let mut issued = false;
+    for manifest in changed {
+        let result = client.setup("/api/setup", cookie, manifest)?;
+        if result["problems"].as_array().is_some_and(|list| !list.is_empty()) {
+            bail!("the schema changed meanwhile, run apply again");
+        }
+        if let Some(key) = result["projectKey"].as_str() {
+            issued = true;
+            let project = manifest["project"].as_str().unwrap_or_default();
+            println!("\nKey of the project \"{project}\", shown only now:\n  {key}\nPut it into DC0_KEY for the import.");
+        }
+    }
+    println!("Done.");
+    if !issued {
+        println!("No new project key was issued, use the one of the project for the import.");
+    }
+    Ok(())
+}
+
+/// Says what applying a schema file would do, returns the number of changes
+fn preview(manifest: &Value, client: &Client, cookie: &str) -> Result<usize> {
+    let preview = client.setup("/api/setup/preview", cookie, manifest)?;
     let problems = preview["problems"].as_array().cloned().unwrap_or_default();
     if !problems.is_empty() {
         let text: Vec<String> = problems.iter().map(describe_problem).collect();
         bail!("dc0 cannot take this schema as it is, nothing was changed:\n  {}", text.join("\n  "));
     }
-    println!("Project \"{}\":", preview["project"].as_str().unwrap_or(&plan.target.project));
+    println!("Project \"{}\":", preview["project"].as_str().or_else(|| manifest["project"].as_str()).unwrap_or_default());
     let mut changes = 0;
     for step in preview["steps"].as_array().into_iter().flatten() {
         let columns = step["columns"]
@@ -343,29 +476,7 @@ fn apply_signed_in(plan: &Plan, client: &Client, cookie: &str, yes: bool) -> Res
             _ => {}
         }
     }
-    if changes == 0 {
-        println!("  everything is already there");
-        return Ok(());
-    }
-    if !yes {
-        print!("Apply? [y/N] ");
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if !answer.trim().eq_ignore_ascii_case("y") {
-            bail!("nothing was changed");
-        }
-    }
-    let result = client.setup("/api/setup", cookie, &manifest)?;
-    if result["problems"].as_array().is_some_and(|list| !list.is_empty()) {
-        bail!("the schema changed meanwhile, run apply again");
-    }
-    println!("Done.");
-    match result["projectKey"].as_str() {
-        Some(key) => println!("\nProject key, shown only now:\n  {key}\nPut it into DC0_KEY for the import."),
-        None => println!("The project already has a key, use it for the import."),
-    }
-    Ok(())
+    Ok(changes)
 }
 
 fn describe_problem(problem: &Value) -> String {
