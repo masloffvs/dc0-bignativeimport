@@ -426,6 +426,10 @@ fn declared_guess(declared: &Declared, values: &[String], dialect: &str, timezon
     let zero_or_one = values.iter().all(|value| value == "0" || value == "1");
 
     match base.as_str() {
+        // Seen in every document of a file, nothing is left to check
+        "int64" => as_is(ColumnType::Integer, Vec::new(), OnInvalid::Reject),
+        "float64" => as_is(ColumnType::Number, Vec::new(), OnInvalid::Reject),
+        "iso8601" => as_is(ColumnType::Datetime, Vec::new(), OnInvalid::Reject),
         "boolean" | "bool" => typed(ColumnType::Boolean, Vec::new(), OnInvalid::Reject, &flag),
         "tinyint" if arguments == "1" && zero_or_one => as_is(ColumnType::Boolean, Vec::new(), OnInvalid::Reject),
         "bit" if (arguments.is_empty() || arguments == "1") && zero_or_one => as_is(ColumnType::Boolean, Vec::new(), OnInvalid::Reject),

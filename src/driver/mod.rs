@@ -3,8 +3,11 @@
 //! A new one: its file next to `csv.rs` and a line in [`DRIVERS`].
 
 mod adminer;
+mod bson;
 mod csv;
+pub mod documents;
 pub mod folder;
+mod json;
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value};
@@ -76,7 +79,7 @@ pub struct Driver {
 /// The imported path, the options and the record
 pub type Identity = fn(&Path, &Options, &[Option<String>]) -> String;
 
-pub const DRIVERS: &[Driver] = &[csv::DRIVER, adminer::DRIVER, folder::DRIVER];
+pub const DRIVERS: &[Driver] = &[csv::DRIVER, adminer::DRIVER, folder::DRIVER, json::DRIVER, bson::DRIVER];
 
 pub fn by_name(name: &str) -> Result<&'static Driver> {
     match DRIVERS.iter().find(|driver| driver.name == name) {

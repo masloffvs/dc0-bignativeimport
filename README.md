@@ -7,8 +7,9 @@ column holds, writes the dc0 schema, cleans the values and sends the rows.
 file -> driver -> detector -> plan (you can edit it) -> filters -> dc0
 ```
 
-It reads CSV and its relatives, gzipped or not (`.csv.gz`), [SQL dumps of Adminer](#sql-dumps-of-adminer) and
-[folders with documents](#folders-with-documents), whose files it uploads.
+It reads CSV and its relatives, gzipped or not (`.csv.gz`), [JSON and BSON](#json-and-bson),
+[SQL dumps of Adminer](#sql-dumps-of-adminer) and [folders with documents](#folders-with-documents), whose files it
+uploads.
 
 ## Install
 
@@ -90,6 +91,39 @@ if you want cleaning.
 - A table keeps the names of its columns where dc0 takes them (`userName` stays). Views, triggers, routines, indexes
   and foreign keys are not imported. A table without rows is created empty.
 - A dump without `CREATE TABLE` (data only) has its types guessed from the values.
+
+## JSON and BSON
+
+`.json`, `.ndjson`, `.jsonl` and `.bson`, each gzipped or not. Made for files of several gigabytes: one document at a
+time is in memory.
+
+```sh
+bignativeimport plan users.bson --project shop          # or users.json
+bignativeimport apply users.plan.json --server http://192.168.1.10 --user admin
+DC0_KEY=dc0_... bignativeimport import users.plan.json --server http://192.168.1.10
+```
+
+- **JSON**: one object on a line (what `mongoexport` writes), an array (`--jsonArray`, pretty printed or not), objects
+  following each other, or an object that wraps the array, such as `{"data": [...]}`. UTF-8, or UTF-16 with a byte
+  order mark.
+- **BSON**: what `mongodump` writes, `--gzip` too. One file is one collection; `*.metadata.json` beside it is not needed.
+  Give the files one by one: a folder is taken for [documents to upload](#folders-with-documents).
+- MongoDB Extended JSON and BSON give the same rows: an id is its 24 hex digits, a date is ISO 8601 in UTC, a UUID is
+  written as usual, other binary values in hex, a regular expression as `/pattern/options`.
+
+`plan` reads the whole file once, so that a field found only in the last document is there and every type fits every
+value. Then:
+
+- A top level field is a column. Objects and arrays stay whole in a `json` column, nothing is flattened.
+- `boolean`, `integer`, `number`, `datetime` (ISO 8601 with a zone) and `json` are used when every value is one, otherwise
+  the column is `string`. Decimals of MongoDB (`Decimal128`) and integers over 64 bits are texts, every digit kept;
+  change the type in the plan to `number` if the rounding of a float is fine.
+- `null` and a missing field are a missing value, an empty string stays a value. Values are not cleaned.
+- `_id` becomes the column `id` and rows are told apart by it: a newer export updates them instead of adding them again.
+- dc0 takes 200 columns in a table, the fields after that are skipped. Read the notes of `plan`.
+- A document with a field that the plan does not have (`--file` with another export) is rejected: run `plan` again.
+- A damaged or cut short file is an error. A plain `.bson` cut exactly between two documents cannot be noticed.
+- A document over 64 MB stops the run; a row over 8 MB is rejected.
 
 ## Folders with documents
 
@@ -206,7 +240,8 @@ Detection is a guess. Read the plan before you import.
 
 ## Big files
 
-- The file is read as a stream, memory does not grow with it. A dump is read once more for every table imported.
+- The file is read as a stream, memory does not grow with it. A dump is read once more for every table imported, JSON
+  and BSON once more for `plan`.
 - A gzipped file needs no unpacking.
 - Rows are sent in batches (`--batch-size`, up to 10,000 rows and 4 MB) by several threads (`--jobs`, one for a core by
   default, from 4 to 16). Each thread also cleans its rows. The server takes more at once when it runs more replicas of
@@ -237,7 +272,8 @@ Set `idFrom` to columns that identify a row, or `uniqueKey`, to update rows from
 
 - **Driver**: a file or folder in `src/driver` that implements `RecordSource`, and a line in `DRIVERS`
   (`src/driver/mod.rs`). It only turns a file into records of strings, a missing value being none. A driver of files
-  with several tables also has a `survey`, one of sources that change between runs an `identity`.
+  with several tables also has a `survey`, one of sources that change between runs an `identity`. A format of documents only reads one document after
+  another: implement `Documents` (`src/driver/documents.rs`), which does the rest.
 - **Filter**: a function in `src/filters`, a variant and its name in `Filter` (`src/filters/mod.rs`). Teach the detector
   when to use it in `src/detect.rs`.
 

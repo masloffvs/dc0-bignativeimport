@@ -39,7 +39,7 @@ impl Read for Counting {
 }
 
 /// The bytes of the file, unpacked if it is gzipped. `read` counts the bytes of the file itself.
-fn unpacked(path: &Path, read: Arc<AtomicU64>) -> Result<Box<dyn Read + Send>> {
+pub(super) fn unpacked(path: &Path, read: Arc<AtomicU64>) -> Result<Box<dyn Read + Send>> {
     let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let counting = BufReader::with_capacity(1 << 16, Counting { file, read });
     let gzipped = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("gz"));
