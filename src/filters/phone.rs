@@ -1,5 +1,16 @@
 use super::Invalid;
+use phonenumber::metadata::Database;
 use phonenumber::{Mode, country};
+use std::cell::LazyCell;
+
+// The numbering plans, a copy of the file that the `phonenumber` crate is built from (Google libphonenumber,
+// Apache-2.0). The database of the crate is one for the whole process with a lock around its regular expressions, which
+// the threads that clean rows would all wait for; every thread gets its own instead.
+thread_local! {
+    static PLANS: LazyCell<Database> = LazyCell::new(|| {
+        Database::parse(include_str!("../../assets/PhoneNumberMetadata.xml")).expect("the numbering plans are valid")
+    });
+}
 
 /// `+79991234567`. A number that the numbering plan of its country does not have is refused, not guessed.
 pub fn e164(value: &str, region: Option<country::Id>) -> Result<String, Invalid> {
@@ -17,12 +28,14 @@ pub fn e164(value: &str, region: Option<country::Id>) -> Result<String, Invalid>
         Some((region, value.clone())),
         (!value.starts_with('+') && digits >= 11).then(|| (None, format!("+{value}"))),
     ];
-    for (region, text) in candidates.into_iter().flatten() {
-        if let Ok(number) = phonenumber::parse(region, &text)
-            && phonenumber::is_valid(&number)
-        {
-            return Ok(number.format().mode(Mode::E164).to_string());
-        }
+    let found = PLANS.with(|plans| {
+        candidates.into_iter().flatten().find_map(|(region, text)| {
+            let number = phonenumber::parse_with(plans, region, &text).ok()?;
+            phonenumber::is_valid_with(plans, &number).then(|| number.format_with(plans).mode(Mode::E164).to_string())
+        })
+    });
+    if let Some(found) = found {
+        return Ok(found);
     }
     Err(if region.is_none() && !value.starts_with('+') {
         "has no country code and the region is not set"

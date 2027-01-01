@@ -1,10 +1,11 @@
-//! CSV and its relatives. Options: `delimiter` (one character or `tab`), `encoding` (a WHATWG label such as
+//! CSV and its relatives, gzipped or not. Options: `delimiter` (one character or `tab`), `encoding` (a WHATWG label such as
 //! `windows-1251`), `header` (bool). Each is detected from the start of the file when missing.
 
 use super::{Driver, Options, RecordSource};
 use anyhow::{Context, Result, anyhow, bail};
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1251, WINDOWS_1252};
 use encoding_rs_io::{DecodeReaderBytes, DecodeReaderBytesBuilder};
+use flate2::read::MultiGzDecoder;
 use serde_json::Value;
 use std::cell::Cell;
 use std::fs::File;
@@ -15,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DRIVER: Driver = Driver {
     name: "csv",
-    extensions: &["csv", "tsv", "txt", "psv"],
+    extensions: &["csv", "tsv", "txt", "psv", "csv.gz", "tsv.gz", "txt.gz", "psv.gz"],
     explicit_nulls: false,
     open,
     survey: None,
@@ -36,8 +37,16 @@ impl Read for Counting {
     }
 }
 
+/// The bytes of the file, unpacked if it is gzipped. `read` counts the bytes of the file itself.
+fn unpacked(path: &Path, read: Arc<AtomicU64>) -> Result<Box<dyn Read + Send>> {
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let counting = BufReader::with_capacity(1 << 16, Counting { file, read });
+    let gzipped = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("gz"));
+    Ok(if gzipped { Box::new(MultiGzDecoder::new(counting)) } else { Box::new(counting) })
+}
+
 struct CsvSource {
-    reader: ::csv::Reader<DecodeReaderBytes<BufReader<Counting>, Vec<u8>>>,
+    reader: ::csv::Reader<DecodeReaderBytes<Box<dyn Read + Send>, Vec<u8>>>,
     record: ::csv::StringRecord,
     headers: Vec<String>,
     read: Arc<AtomicU64>,
@@ -47,9 +56,8 @@ struct CsvSource {
 }
 
 fn open(path: &Path, options: &Options) -> Result<Box<dyn RecordSource>> {
-    let open_file = || File::open(path).with_context(|| format!("cannot open {}", path.display()));
     let mut head = Vec::new();
-    open_file()?.take(HEAD_BYTES).read_to_end(&mut head)?;
+    unpacked(path, Default::default())?.take(HEAD_BYTES).read_to_end(&mut head)?;
 
     let encoding = match options.get("encoding").and_then(Value::as_str) {
         Some(label) => Encoding::for_label(label.as_bytes()).ok_or_else(|| anyhow!("unknown encoding \"{label}\""))?,
@@ -66,15 +74,11 @@ fn open(path: &Path, options: &Options) -> Result<Box<dyn RecordSource>> {
     let header = options.get("header").and_then(Value::as_bool).unwrap_or_else(|| looks_like_header(&first));
 
     let read = Arc::new(AtomicU64::new(0));
-    let counting = Counting {
-        file: open_file()?,
-        read: read.clone(),
-    };
     let decoded = DecodeReaderBytesBuilder::new()
         .encoding(Some(encoding))
         .bom_override(true)
         .strip_bom(true)
-        .build_with_buffer(BufReader::with_capacity(1 << 16, counting), vec![0; 1 << 16])?;
+        .build_with_buffer(unpacked(path, read.clone())?, vec![0; 1 << 16])?;
     let mut reader = ::csv::ReaderBuilder::new().delimiter(delimiter).has_headers(false).flexible(true).from_reader(decoded);
 
     let headers = if header {
@@ -117,6 +121,10 @@ impl RecordSource for CsvSource {
         record.clear();
         record.extend(self.record.iter().map(|value| Some(value.to_string())));
         Ok(true)
+    }
+
+    fn skip_record(&mut self) -> Result<bool> {
+        Ok(self.reader.read_record(&mut self.record)?)
     }
 
     fn bytes_read(&self) -> u64 {
@@ -208,4 +216,29 @@ fn looks_like_header(first: &[String]) -> bool {
         let digits = cell.chars().filter(char::is_ascii_digit).count();
         !cell.is_empty() && (cell.contains('@') || cell.chars().all(|c| !c.is_alphabetic()) && digits > 0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn a_gzipped_file_and_records_passed_over() {
+        let path = std::env::temp_dir().join(format!("bni-{}.csv.gz", std::process::id()));
+        let mut file = flate2::write::GzEncoder::new(File::create(&path).unwrap(), Default::default());
+        file.write_all(b"id;name\n1;a\n2;\"two\nlines\"\n3;c\n").unwrap();
+        file.finish().unwrap();
+
+        let mut source = open(&path, &Options::new()).unwrap();
+        assert_eq!(source.headers(), ["id", "name"]);
+        assert!(source.skip_record().unwrap());
+        assert!(source.skip_record().unwrap());
+        let mut record = Vec::new();
+        assert!(source.next_record(&mut record).unwrap());
+        assert_eq!(record, [Some("3".to_string()), Some("c".to_string())]);
+        assert!(!source.skip_record().unwrap());
+        drop(source);
+        std::fs::remove_file(path).unwrap();
+    }
 }

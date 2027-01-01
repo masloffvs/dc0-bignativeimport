@@ -17,11 +17,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// The gateway takes requests of up to 10 MB
-const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+/// The gateway takes requests of up to 10 MB and keeps up to this much in memory, larger ones go through a file
+const REQUEST_BYTES: usize = 4 * 1024 * 1024;
+/// A row larger than this is not sent at all
+const MAX_ROW_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_ROWS: usize = 10_000;
+/// Tries to reach a server that has never answered before we give up: the address is probably wrong
 const ATTEMPTS: u32 = 10;
 /// Requests of one batch refused one after another before we give up: the table differs from the plan
 const MAX_REFUSALS: u32 = 50;
@@ -40,6 +43,9 @@ pub struct Settings {
     pub destination: Destination,
     pub batch_size: usize,
     pub jobs: usize,
+    /// For how long a request is repeated while the server does not take it: a full disk of its queue takes hours to
+    /// empty
+    pub patience: Duration,
     pub rejects: PathBuf,
     /// Where the position is kept; none for a dry run
     pub state: Option<PathBuf>,
@@ -153,6 +159,8 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
         ..Default::default()
     };
 
+    // The server has taken rows of this file before, so it is the right one and worth waiting for
+    let reached = AtomicBool::new(state.imported > 0);
     let mut rejects = Rejects::new(&settings.rejects, &headers, start > 0)?;
     let mut preview = match &settings.destination {
         Destination::DryRun(Some(file)) => Some(Mutex::new(File::create(file)?)),
@@ -164,7 +172,7 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
     } else {
         ProgressBar::new(std::fs::metadata(path)?.len())
     };
-    progress.set_style(ProgressStyle::with_template("{bar:30} {percent:>3}%  {msg}  {elapsed}")?);
+    progress.set_style(ProgressStyle::with_template("{bar:30} {percent:>3}%  {msg}  {elapsed}, {eta} left")?);
 
     let jobs = settings.jobs.clamp(1, 32);
     let batch_size = settings.batch_size.clamp(1, MAX_REQUEST_ROWS);
@@ -175,12 +183,12 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
     let mut warnings = vec![0u64; converter.warning_columns().len()];
 
     let outcome: Result<()> = std::thread::scope(|scope| {
-        let reader = scope.spawn(|| read(source.as_mut(), start, batch_size, job_sender, &stop));
+        let reader = scope.spawn(|| read(source.as_mut(), start, batch_size, job_sender, &stop, &progress));
         for _ in 0..jobs {
             let receiver = job_receiver.clone();
             let sender = done_sender.clone();
-            let (converter, preview, stop, progress) = (&converter, preview.as_ref(), &stop, &progress);
-            scope.spawn(move || work(plan, converter, settings, preview, &receiver, sender, stop, progress));
+            let (converter, preview, stop, reached, progress) = (&converter, preview.as_ref(), &stop, &reached, &progress);
+            scope.spawn(move || work(plan, converter, settings, preview, &receiver, sender, stop, reached, progress));
         }
         drop(done_sender);
         drop(job_receiver);
@@ -217,7 +225,8 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
                     write_json(file, &serde_json::to_value(&state)?)?;
                 }
                 progress.set_position(done.bytes_read);
-                progress.set_message(format!("{} rows, {} rejected", state.imported, state.rejected));
+                let rate = (summary.imported + summary.rejected) as f64 / progress.elapsed().as_secs_f64().max(1.0);
+                progress.set_message(format!("{} rows, {} rejected, {rate:.0} rows/s", state.imported, state.rejected));
             }
         }
         let read = reader.join().map_err(|_| anyhow!("the reader thread crashed"))?;
@@ -246,23 +255,35 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
     Ok(summary)
 }
 
-fn read(source: &mut dyn RecordSource, start: u64, batch_size: usize, jobs: SyncSender<Job>, stop: &AtomicBool) -> Result<()> {
+fn read(source: &mut dyn RecordSource, start: u64, batch_size: usize, jobs: SyncSender<Job>, stop: &AtomicBool, progress: &ProgressBar) -> Result<()> {
     let mut record = Vec::new();
     let mut records = Vec::with_capacity(batch_size);
     let mut bytes = 0;
     let (mut number, mut first, mut index) = (0u64, start, 0u64);
+
+    // What earlier runs took care of is passed over without being built into records
+    while number < start && !stop.load(Ordering::Relaxed) {
+        if !source.skip_record().with_context(|| format!("cannot read record {}", number + 1))? {
+            break;
+        }
+        number += 1;
+        if number % 100_000 == 0 {
+            progress.set_position(source.bytes_read());
+            progress.set_message(format!("passing over {number} of {start} records"));
+        }
+    }
+    // The time to the end is reckoned from the sending, not from the passing over
+    progress.reset_eta();
+
     loop {
         let more = !stop.load(Ordering::Relaxed) && source.next_record(&mut record).with_context(|| format!("cannot read record {}", number + 1))?;
         if more {
             number += 1;
-            if number <= start {
-                continue;
-            }
             bytes += record.iter().flatten().map(String::len).sum::<usize>();
             records.push(std::mem::take(&mut record));
         }
         // Long rows make a batch smaller: what waits in memory is bounded by bytes too
-        if records.len() >= batch_size || bytes >= MAX_REQUEST_BYTES || (!more && !records.is_empty()) {
+        if records.len() >= batch_size || bytes >= REQUEST_BYTES || (!more && !records.is_empty()) {
             let count = records.len() as u64;
             let job = Job {
                 index,
@@ -293,6 +314,7 @@ fn work(
     jobs: &Mutex<Receiver<Job>>,
     done: SyncSender<Result<Done>>,
     stop: &AtomicBool,
+    reached: &AtomicBool,
     progress: &ProgressBar,
 ) {
     loop {
@@ -302,7 +324,7 @@ fn work(
         if stop.load(Ordering::Relaxed) {
             continue;
         }
-        let result = process(plan, converter, settings, preview, job, stop, progress);
+        let result = process(plan, converter, settings, preview, job, stop, reached, progress);
         let failed = result.is_err();
         if failed {
             stop.store(true, Ordering::Relaxed);
@@ -313,7 +335,17 @@ fn work(
     }
 }
 
-fn process(plan: &Plan, converter: &Converter, settings: &Settings, preview: Option<&Mutex<File>>, job: Job, stop: &AtomicBool, progress: &ProgressBar) -> Result<Done> {
+#[allow(clippy::too_many_arguments)]
+fn process(
+    plan: &Plan,
+    converter: &Converter,
+    settings: &Settings,
+    preview: Option<&Mutex<File>>,
+    job: Job,
+    stop: &AtomicBool,
+    reached: &AtomicBool,
+    progress: &ProgressBar,
+) -> Result<Done> {
     let mut rows: Vec<(u64, String)> = Vec::with_capacity(job.records.len());
     let mut rejects = Vec::new();
     let mut warnings = vec![0u64; converter.warning_columns().len()];
@@ -322,7 +354,7 @@ fn process(plan: &Plan, converter: &Converter, settings: &Settings, preview: Opt
         match converter.convert(number, record) {
             Ok(row) => {
                 let text = serde_json::to_string(&row.values)?;
-                if text.len() + 2 > MAX_REQUEST_BYTES {
+                if text.len() + 2 > MAX_ROW_BYTES {
                     rejects.push(Reject {
                         number,
                         reason: "the row is larger than 8 MB".into(),
@@ -358,11 +390,14 @@ fn process(plan: &Plan, converter: &Converter, settings: &Settings, preview: Opt
             let mut limit = MAX_REQUEST_ROWS;
             let mut attempt = 0;
             let mut refusals = 0;
+            // Since when the server has not taken this batch
+            let mut refused_since = None;
             while !rows.is_empty() {
                 let mut body = String::from("[");
                 let mut count = 0;
                 for (_, row) in rows.iter().take(limit) {
-                    if count > 0 && body.len() + row.len() + 2 > MAX_REQUEST_BYTES {
+                    // One row larger than the usual request goes alone
+                    if count > 0 && body.len() + row.len() + 2 > REQUEST_BYTES {
                         break;
                     }
                     if count > 0 {
@@ -372,7 +407,12 @@ fn process(plan: &Plan, converter: &Converter, settings: &Settings, preview: Opt
                     count += 1;
                 }
                 body.push(']');
-                match client.ingest(&plan.target.table, key, actor, body.as_bytes()) {
+                let sent = client.ingest(&plan.target.table, key, actor, body.as_bytes());
+                if !matches!(sent, Sent::Later(_) | Sent::Unreachable(_)) {
+                    reached.store(true, Ordering::Relaxed);
+                    refused_since = None;
+                }
+                match sent {
                     Sent::Accepted => {
                         imported += count as u64;
                         rows.drain(..count);
@@ -417,16 +457,16 @@ fn process(plan: &Plan, converter: &Converter, settings: &Settings, preview: Opt
                     Sent::TooLarge => bail!("the server does not take even one row: it is too large"),
                     Sent::Later(reason) => {
                         attempt += 1;
-                        if attempt >= ATTEMPTS {
-                            bail!("gave up after {ATTEMPTS} attempts: {reason}");
+                        let since = *refused_since.get_or_insert_with(Instant::now);
+                        wait(attempt, since, settings.patience, &reason, stop, progress)?;
+                    }
+                    Sent::Unreachable(reason) => {
+                        attempt += 1;
+                        if !reached.load(Ordering::Relaxed) && attempt >= ATTEMPTS {
+                            bail!("cannot reach the server after {ATTEMPTS} attempts: {reason}");
                         }
-                        progress.suspend(|| eprintln!("retrying ({attempt}/{ATTEMPTS}): {reason}"));
-                        for _ in 0..(1u32 << attempt.min(5)).min(30) * 10 {
-                            if stop.load(Ordering::Relaxed) {
-                                bail!("stopped");
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
+                        let since = *refused_since.get_or_insert_with(Instant::now);
+                        wait(attempt, since, settings.patience, &reason, stop, progress)?;
                     }
                     Sent::Fatal(reason) => bail!("{reason}"),
                 }
@@ -442,6 +482,34 @@ fn process(plan: &Plan, converter: &Converter, settings: &Settings, preview: Opt
         rejects,
         warnings,
     })
+}
+
+/// Before a request is sent again: longer after every attempt, up to a minute. An error once `patience` is over.
+fn wait(attempt: u32, since: Instant, patience: Duration, reason: &str, stop: &AtomicBool, progress: &ProgressBar) -> Result<()> {
+    let waited = since.elapsed();
+    if waited >= patience {
+        bail!("gave up after {} minutes: {reason}", waited.as_secs() / 60);
+    }
+    let seconds = (1u64 << attempt.min(6)).min(60);
+    // Every thread waits on its own: say it once for all of them
+    static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+    let due = SAID.lock().is_ok_and(|mut said| {
+        let due = said.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+        if due {
+            *said = Some(Instant::now());
+        }
+        due
+    });
+    if due {
+        progress.suspend(|| eprintln!("the server does not take rows ({reason}), still trying"));
+    }
+    for _ in 0..seconds * 10 {
+        if stop.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// A CSV of what was not imported: the number of the record, the reason, then the record as it was

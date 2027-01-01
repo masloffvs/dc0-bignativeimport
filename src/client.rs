@@ -21,8 +21,10 @@ pub enum Sent {
     /// Some rows do not match the table; nothing was saved
     Rows(Vec<RowError>),
     TooLarge,
-    /// Worth another try
+    /// The server answered that it cannot take rows now: worth another try
     Later(String),
+    /// No answer at all: a network in trouble, a server being restarted, or a wrong address
+    Unreachable(String),
     /// Nothing will be accepted until something is fixed
     Fatal(String),
 }
@@ -64,7 +66,7 @@ impl Client {
             .send(body);
         let mut response = match response {
             Ok(response) => response,
-            Err(error) => return Sent::Later(error.to_string()),
+            Err(error) => return Sent::Unreachable(error.to_string()),
         };
         let status = response.status().as_u16();
         let text = response.body_mut().read_to_string().unwrap_or_default();

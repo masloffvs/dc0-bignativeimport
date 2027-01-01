@@ -7,7 +7,7 @@ column holds, writes the dc0 schema, cleans the values and sends the rows.
 file -> driver -> detector -> plan (you can edit it) -> filters -> dc0
 ```
 
-It reads CSV and its relatives, and [SQL dumps of Adminer](#sql-dumps-of-adminer).
+It reads CSV and its relatives, gzipped or not (`.csv.gz`), and [SQL dumps of Adminer](#sql-dumps-of-adminer).
 
 ## Install
 
@@ -18,6 +18,9 @@ cargo build --release
 ```
 
 The binary is `target/release/bignativeimport`.
+
+`assets/PhoneNumberMetadata.xml` holds the numbering plans of [libphonenumber](https://github.com/google/libphonenumber)
+(Apache-2.0), the copy that comes with the `phonenumber` crate. Update both together.
 
 ## Use
 
@@ -157,8 +160,15 @@ Detection is a guess. Read the plan before you import.
 ## Big files
 
 - The file is read as a stream, memory does not grow with it. A dump is read once more for every table imported.
-- Rows are sent in batches (`--batch-size`, up to 10,000 rows and 8 MB) by several connections (`--jobs`).
-- A server that is busy or restarting is retried with growing pauses.
+- A gzipped file needs no unpacking.
+- Rows are sent in batches (`--batch-size`, up to 10,000 rows and 4 MB) by several threads (`--jobs`, one for a core by
+  default, from 4 to 16). Each thread also cleans its rows. The server takes more at once when it runs more replicas of
+  its intake (`INTAKE_REPLICAS` of dc0).
+- A server that is busy, restarting or out of room for its queue is waited for, with pauses of up to a minute, for up to
+  24 hours (`--wait-hours`). One that has never answered is given up after 10 attempts.
+- The progress bar shows rows per second and the time left.
+- Batches, not `/api/ingest/<table>/stream`: a batch is taken as a whole or not at all, so a refused row is known
+  exactly and a repeat is safe. The stream address is no faster for requests of this size.
 
 ## Rejected rows
 
@@ -168,7 +178,8 @@ edit the plan and run again. The file holds your data as it is: treat it as care
 
 ## Running it again
 
-The position is saved to `<plan>.state.json` after every batch. An interrupted import continues with the same command.
+The position is saved to `<plan>.state.json` after every batch. An interrupted import continues with the same command;
+the records before the position are read again but not cleaned or sent, which is far faster than importing them was.
 `--restart` starts from the beginning.
 
 Every row gets an `_id` made of the file and the position of the row, so rows sent twice are merged by dc0 into one (rows

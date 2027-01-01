@@ -219,5 +219,10 @@ fn is_table_name(name: &str) -> bool {
 
 pub fn write_json(path: &Path, value: &Value) -> Result<()> {
     let text = serde_json::to_string_pretty(value)? + "\n";
-    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+    // Written next to it and renamed: a crash or a full disk leaves the old file, not a half of the new one
+    let mut next = path.as_os_str().to_owned();
+    next.push(".new");
+    std::fs::write(&next, text)
+        .and_then(|()| std::fs::rename(&next, path))
+        .with_context(|| format!("cannot write {}", path.display()))
 }

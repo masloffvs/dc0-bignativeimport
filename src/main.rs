@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Imports large local files into dc0: detects the schema, cleans the values, sends the rows.
 ///
@@ -82,9 +83,12 @@ enum Command {
         /// Rows in one request, up to 10000
         #[arg(long, default_value_t = 5000)]
         batch_size: usize,
-        /// Requests sent at the same time
-        #[arg(long, default_value_t = 4)]
-        jobs: usize,
+        /// Threads that clean rows and send them at the same time, up to 32 [default: one for a core, 4 to 16]
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Hours to keep trying while the server does not take rows
+        #[arg(long, default_value_t = 24)]
+        wait_hours: u64,
         /// Forget the progress of an earlier run
         #[arg(long)]
         restart: bool,
@@ -195,9 +199,11 @@ fn run(command: Command) -> Result<()> {
             preview,
             batch_size,
             jobs,
+            wait_hours,
             restart,
             quiet,
         } => {
+            let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |cores| cores.get().clamp(4, 16)));
             let several = plans.len() > 1;
             if several && preview.is_some() {
                 bail!("--preview takes one plan");
@@ -224,6 +230,7 @@ fn run(command: Command) -> Result<()> {
                     destination,
                     batch_size,
                     jobs,
+                    patience: Duration::from_secs(wait_hours.saturating_mul(3600)),
                     rejects: rejects.clone(),
                     state: (!dry_run).then(|| sibling(plan_path, "state.json")),
                     restart,
@@ -308,7 +315,8 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let stem = name
         .strip_suffix(".plan.json")
         .or_else(|| name.strip_suffix(".sql.gz"))
-        .or_else(|| name.rsplit_once('.').map(|(stem, _)| stem))
+        // `data.csv.gz` is `data`, as `data.csv` is
+        .or_else(|| name.strip_suffix(".gz").unwrap_or(name).rsplit_once('.').map(|(stem, _)| stem))
         .unwrap_or(name);
     path.with_file_name(format!("{stem}.{suffix}"))
 }

@@ -133,7 +133,12 @@ impl Converter {
                 }
             }
         }
-        hash.finalize()[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        // Not `format!` for every byte: it is done for every row
+        hash.finalize()[..16]
+            .iter()
+            .flat_map(|byte| [HEX[usize::from(byte >> 4)] as char, HEX[usize::from(byte & 15)] as char])
+            .collect()
     }
 }
 

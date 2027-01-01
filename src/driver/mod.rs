@@ -17,6 +17,11 @@ pub trait RecordSource: Send {
     fn headers(&self) -> &[String];
     /// Fills `record`, returns false at the end of the file. None is a value the file says is missing.
     fn next_record(&mut self, record: &mut Vec<Option<String>>) -> Result<bool>;
+    /// Passes over a record, returns false at the end of the file. For the records an earlier run has imported, of
+    /// which there may be billions.
+    fn skip_record(&mut self) -> Result<bool> {
+        self.next_record(&mut Vec::new())
+    }
     /// How far into the file we are, for the progress bar
     fn bytes_read(&self) -> u64;
     /// The settings the file was opened with, detected ones included
