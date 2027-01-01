@@ -20,6 +20,7 @@ pub const DRIVER: Driver = Driver {
     explicit_nulls: false,
     open,
     survey: None,
+    identity: None,
 };
 
 const HEAD_BYTES: u64 = 1024 * 1024;

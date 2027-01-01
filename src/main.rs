@@ -10,7 +10,8 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Imports large local files into dc0: detects the schema, cleans the values, sends the rows.
+/// Imports large local files into dc0: detects the schema, cleans the values, sends the rows. A folder of folders with
+/// documents is uploaded file by file.
 ///
 /// The usual way: `plan` a file, look at the plan, `apply` it to dc0, `import` it. A database dump gets a plan for every
 /// table; `apply` and `import` take them all at once.
@@ -62,7 +63,7 @@ enum Command {
         /// Imported one after another; the ones that are done are passed over when the command is run again
         #[arg(required = true)]
         plans: Vec<PathBuf>,
-        /// Import this file instead of the one named in the plan
+        /// Import this file or folder instead of the one named in the plan
         #[arg(long)]
         file: Option<PathBuf>,
         /// Address of dc0, such as http://192.168.1.10
@@ -100,7 +101,11 @@ enum Command {
 
 #[derive(Args)]
 struct Detect {
+    /// A file, or a folder with documents
     file: PathBuf,
+    /// Folder: a row for every "file" or for every "folder" with all its files [default: file]
+    #[arg(long, value_parser = ["file", "folder"])]
+    per: Option<String>,
     /// How to read the file [default: by its extension]
     #[arg(long)]
     driver: Option<String>,
@@ -144,6 +149,9 @@ impl Detect {
         }
         if let Some(encoding) = &self.encoding {
             options.insert("encoding".into(), json!(encoding));
+        }
+        if let Some(per) = &self.per {
+            options.insert("per".into(), json!(per));
         }
         if self.header || self.no_header {
             options.insert("header".into(), json!(self.header));
@@ -233,6 +241,7 @@ fn run(command: Command) -> Result<()> {
                     patience: Duration::from_secs(wait_hours.saturating_mul(3600)),
                     rejects: rejects.clone(),
                     state: (!dry_run).then(|| sibling(plan_path, "state.json")),
+                    journal: (!dry_run).then(|| sibling(plan_path, "files.ndjson")),
                     restart,
                     skip_completed: several,
                     quiet: quiet || !std::io::stderr().is_terminal(),
@@ -244,6 +253,12 @@ fn run(command: Command) -> Result<()> {
                 if summary.completed_before {
                     println!("Imported by an earlier run");
                     continue;
+                }
+                if summary.uploaded > 0 {
+                    println!("Uploaded {} file(s)", summary.uploaded);
+                }
+                if summary.unchanged > 0 {
+                    println!("Already there: {} rows", summary.unchanged);
                 }
                 if summary.skipped > 0 {
                     println!("Continued after {} records of the earlier run", summary.skipped);
@@ -279,7 +294,7 @@ fn write_plans(detect: &Detect, out: Option<PathBuf>, force: bool) -> Result<()>
             } else {
                 "plan.json".to_string()
             };
-            out.clone().unwrap_or_else(|| sibling(&detect.file, &suffix))
+            out.clone().unwrap_or_else(|| beside(&detect.file, &suffix))
         })
         .collect();
     // All or nothing: a plan that was edited must not be lost halfway
@@ -307,6 +322,17 @@ fn write_plans(detect: &Detect, out: Option<PathBuf>, force: bool) -> Result<()>
 /// Quoted if a shell would split it
 fn argument(path: &str) -> String {
     if path.contains(' ') { format!("\"{path}\"") } else { path.to_string() }
+}
+
+/// `data.csv` -> `data.<suffix>`; a folder `scans` -> `scans.<suffix>` next to it, not inside: a plan is not a document
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    if !path.is_dir() {
+        return sibling(path, suffix);
+    }
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("import");
+    // The whole name: "scans 2024.03" has no extension
+    path.with_file_name(format!("{name}.{suffix}"))
 }
 
 /// `data.csv` or `data.plan.json` -> `data.<suffix>` in the same folder

@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fs::File;
+use std::path::Path;
 use std::time::Duration;
 use ureq::Agent;
 
@@ -26,6 +28,17 @@ pub enum Sent {
     /// No answer at all: a network in trouble, a server being restarted, or a wrong address
     Unreachable(String),
     /// Nothing will be accepted until something is fixed
+    Fatal(String),
+}
+
+/// What became of the upload of a file
+#[derive(Debug)]
+pub enum Uploaded {
+    /// What the column of the row takes
+    Stored(String),
+    TooLarge,
+    Later(String),
+    Unreachable(String),
     Fatal(String),
 }
 
@@ -53,6 +66,49 @@ impl Client {
             .build()
             .into();
         Ok(Self { agent, base })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.base
+    }
+
+    /// Puts a file of `size` bytes on the disk for files of the project
+    pub fn upload(&self, path: &Path, size: u64, content_type: &str, key: &str, actor: &str) -> Uploaded {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) => return Uploaded::Fatal(format!("cannot open {}: {error}", path.display())),
+        };
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+        let response = self
+            .agent
+            .post(format!("{}/api/files", self.base))
+            .config()
+            // Large files over slow networks: at least 128 KB a second
+            .timeout_global(Some(Duration::from_secs(120 + size / (128 * 1024))))
+            .build()
+            .header("Authorization", format!("Bearer {key}"))
+            .header("X-Actor", actor)
+            .header("X-File-Name", percent(name))
+            .header("Content-Type", content_type)
+            .send(file);
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => return Uploaded::Unreachable(error.to_string()),
+        };
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_default();
+        let message = parsed["message"]
+            .as_str()
+            .map_or_else(|| format!("HTTP {status}"), |message| format!("HTTP {status}: {message}"));
+        match (status, parsed["file"].as_str()) {
+            (201, Some(file)) => Uploaded::Stored(file.to_string()),
+            (413, _) => Uploaded::TooLarge,
+            // 400: the file did not arrive whole
+            (408 | 429 | 500..=599, _) => Uploaded::Later(message),
+            (400, _) if message.contains("arrive whole") => Uploaded::Later(message),
+            _ => Uploaded::Fatal(message),
+        }
     }
 
     /// `body` is a JSON array of rows
@@ -133,4 +189,17 @@ impl Client {
         }
         Ok(parsed)
     }
+}
+
+/// A header takes ASCII only, dc0 reads the name back
+fn percent(name: &str) -> String {
+    name.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
 }

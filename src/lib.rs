@@ -8,5 +8,6 @@ pub mod detect;
 pub mod driver;
 pub mod filters;
 pub mod import;
+pub mod journal;
 pub mod plan;
 pub mod text;

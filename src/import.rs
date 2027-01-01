@@ -2,13 +2,15 @@
 //! Memory does not grow with the file. The position reached is saved after every batch, so an import can be stopped at
 //! any moment and started again.
 
-use crate::client::{Client, Sent};
+use crate::client::{Client, Sent, Uploaded};
 use crate::convert::Converter;
 use crate::driver::{self, RecordSource};
-use crate::plan::{Plan, write_json};
+use crate::journal::{Journal, Version, digest};
+use crate::plan::{ColumnType, Plan, write_json};
 use anyhow::{Context, Result, anyhow, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -28,6 +30,10 @@ const MAX_REQUEST_ROWS: usize = 10_000;
 const ATTEMPTS: u32 = 10;
 /// Requests of one batch refused one after another before we give up: the table differs from the plan
 const MAX_REFUSALS: u32 = 50;
+/// A batch of rows with files is small: its files are uploaded one by one before the rows are sent
+const FILE_ROWS: usize = 20;
+/// The most dc0 takes in one file
+const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub enum Destination {
     Server {
@@ -49,6 +55,8 @@ pub struct Settings {
     pub rejects: PathBuf,
     /// Where the position is kept; none for a dry run
     pub state: Option<PathBuf>,
+    /// What was uploaded and sent, for plans with files and sources that change between runs; none for a dry run
+    pub journal: Option<PathBuf>,
     pub restart: bool,
     /// Leave a finished import be instead of failing, for a run of several plans
     pub skip_completed: bool,
@@ -59,6 +67,10 @@ pub struct Settings {
 pub struct Summary {
     /// Records that earlier runs had already taken care of
     pub skipped: u64,
+    /// Rows that dc0 already had, found by the journal
+    pub unchanged: u64,
+    /// Files that this run has put on the disk
+    pub uploaded: u64,
     pub imported: u64,
     pub rejected: u64,
     /// Nothing was done: an earlier run had finished
@@ -114,19 +126,44 @@ struct Done {
     end: u64,
     bytes_read: u64,
     imported: u64,
+    unchanged: u64,
+    uploaded: u64,
     rejects: Vec<Reject>,
     warnings: Vec<u64>,
+}
+
+/// What the workers share about the files of rows
+struct Files {
+    /// The imported folder
+    root: PathBuf,
+    /// Names of the columns that hold files
+    columns: Vec<String>,
+    journal: Option<Journal>,
+}
+
+/// A row that is ready to be sent
+struct Ready {
+    number: u64,
+    text: String,
+    /// Its `_id` and the files it came with, for the journal
+    mark: Option<(String, String)>,
 }
 
 pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
     let driver = driver::by_name(&plan.source.driver)?;
     let mut source = (driver.open)(path, &plan.source.options)?;
     let headers = source.headers().to_vec();
-    let fingerprint = fingerprint(path)?;
-    let converter = Converter::new(plan, &headers, &fingerprint)?;
+    // Such a source changes between runs: records are remembered by what they are, in the journal, not by position
+    let incremental = driver.identity.is_some();
+    let fingerprint = if incremental { String::new() } else { fingerprint(path)? };
+    let mut converter = Converter::new(plan, &headers, &fingerprint)?;
+    if let Some(identity) = driver.identity {
+        converter = converter.identify_by(identity, &std::path::absolute(path)?, &plan.source.options);
+    }
     let plan_hash = hex(&Sha256::digest(serde_json::to_vec(plan)?));
 
-    let previous = match &settings.state {
+    let state_file = settings.state.as_ref().filter(|_| !incremental);
+    let previous = match state_file {
         Some(file) if file.exists() && !settings.restart => {
             let state: State = serde_json::from_slice(&std::fs::read(file)?).with_context(|| format!("{} is damaged, use --restart", file.display()))?;
             if state.file != fingerprint || state.plan != plan_hash {
@@ -159,8 +196,21 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
         ..Default::default()
     };
 
+    let columns: Vec<String> = plan.active().filter(|column| column.kind == ColumnType::File).map(|column| column.name.clone()).collect();
+    let journal = match (&settings.journal, &settings.destination) {
+        (Some(file), Destination::Server { client, .. }) if incremental || !columns.is_empty() => {
+            Some(Journal::open(file, client.address(), plan.target.project.trim(), &plan.target.table, settings.restart)?)
+        }
+        _ => None,
+    };
+    let files = Files {
+        root: path.to_path_buf(),
+        columns,
+        journal,
+    };
+
     // The server has taken rows of this file before, so it is the right one and worth waiting for
-    let reached = AtomicBool::new(state.imported > 0);
+    let reached = AtomicBool::new(state.imported > 0 || files.journal.as_ref().is_some_and(|journal| !journal.is_empty()));
     let mut rejects = Rejects::new(&settings.rejects, &headers, start > 0)?;
     let mut preview = match &settings.destination {
         Destination::DryRun(Some(file)) => Some(Mutex::new(File::create(file)?)),
@@ -170,12 +220,16 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
     let progress = if settings.quiet {
         ProgressBar::hidden()
     } else {
-        ProgressBar::new(std::fs::metadata(path)?.len())
+        ProgressBar::new(match source.size() {
+            Some(size) => size,
+            None => std::fs::metadata(path)?.len(),
+        })
     };
     progress.set_style(ProgressStyle::with_template("{bar:30} {percent:>3}%  {msg}  {elapsed}, {eta} left")?);
 
     let jobs = settings.jobs.clamp(1, 32);
-    let batch_size = settings.batch_size.clamp(1, MAX_REQUEST_ROWS);
+    let most = if files.columns.is_empty() { MAX_REQUEST_ROWS } else { FILE_ROWS };
+    let batch_size = settings.batch_size.clamp(1, most);
     let (job_sender, job_receiver) = sync_channel::<Job>(jobs);
     let (done_sender, done_receiver) = sync_channel::<Result<Done>>(jobs);
     let job_receiver = Arc::new(Mutex::new(job_receiver));
@@ -187,8 +241,8 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
         for _ in 0..jobs {
             let receiver = job_receiver.clone();
             let sender = done_sender.clone();
-            let (converter, preview, stop, reached, progress) = (&converter, preview.as_ref(), &stop, &reached, &progress);
-            scope.spawn(move || work(plan, converter, settings, preview, &receiver, sender, stop, reached, progress));
+            let (converter, files, preview, stop, reached, progress) = (&converter, &files, preview.as_ref(), &stop, &reached, &progress);
+            scope.spawn(move || work(plan, converter, files, settings, preview, &receiver, sender, stop, reached, progress));
         }
         drop(done_sender);
         drop(job_receiver);
@@ -217,11 +271,13 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
                     *total += count;
                 }
                 summary.imported += done.imported;
+                summary.unchanged += done.unchanged;
+                summary.uploaded += done.uploaded;
                 summary.rejected += done.rejects.len() as u64;
                 state.next_record = done.end;
                 state.imported += done.imported;
                 state.rejected += done.rejects.len() as u64;
-                if let Some(file) = &settings.state {
+                if let Some(file) = state_file {
                     write_json(file, &serde_json::to_value(&state)?)?;
                 }
                 progress.set_position(done.bytes_read);
@@ -242,7 +298,7 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
     outcome.with_context(|| format!("stopped after {} imported rows; run the same command to continue", state.imported))?;
 
     state.completed = true;
-    if let Some(file) = &settings.state {
+    if let Some(file) = state_file {
         write_json(file, &serde_json::to_value(&state)?)?;
     }
     summary.warnings = converter
@@ -309,6 +365,7 @@ fn read(source: &mut dyn RecordSource, start: u64, batch_size: usize, jobs: Sync
 fn work(
     plan: &Plan,
     converter: &Converter,
+    files: &Files,
     settings: &Settings,
     preview: Option<&Mutex<File>>,
     jobs: &Mutex<Receiver<Job>>,
@@ -324,7 +381,7 @@ fn work(
         if stop.load(Ordering::Relaxed) {
             continue;
         }
-        let result = process(plan, converter, settings, preview, job, stop, reached, progress);
+        let result = process(plan, converter, files, settings, preview, job, stop, reached, progress);
         let failed = result.is_err();
         if failed {
             stop.store(true, Ordering::Relaxed);
@@ -339,6 +396,7 @@ fn work(
 fn process(
     plan: &Plan,
     converter: &Converter,
+    files: &Files,
     settings: &Settings,
     preview: Option<&Mutex<File>>,
     job: Job,
@@ -346,13 +404,58 @@ fn process(
     reached: &AtomicBool,
     progress: &ProgressBar,
 ) -> Result<Done> {
-    let mut rows: Vec<(u64, String)> = Vec::with_capacity(job.records.len());
+    let mut rows: Vec<Ready> = Vec::with_capacity(job.records.len());
+    let (mut unchanged, mut uploaded) = (0, 0);
     let mut rejects = Vec::new();
     let mut warnings = vec![0u64; converter.warning_columns().len()];
     for (offset, record) in job.records.iter().enumerate() {
         let number = job.first + offset as u64;
         match converter.convert(number, record) {
-            Ok(row) => {
+            Ok(mut row) => {
+                let mut mark = None;
+                if !files.columns.is_empty() || files.journal.is_some() {
+                    let attached = match attached(files, &row.values) {
+                        Ok(attached) => attached,
+                        Err(reason) => {
+                            rejects.push(Reject {
+                                number,
+                                reason,
+                                record: record.clone(),
+                            });
+                            continue;
+                        }
+                    };
+                    if let Some(journal) = &files.journal {
+                        let id = row.values["_id"].as_str().unwrap_or_default().to_string();
+                        let versions: Vec<String> = attached
+                            .iter()
+                            .map(|file| format!("{}/{}/{}", file.version.file, file.version.size, file.version.modified))
+                            .collect();
+                        let versions = digest(versions.iter().map(String::as_str));
+                        if journal.has_row(&id, &versions) {
+                            unchanged += 1;
+                            continue;
+                        }
+                        mark = Some((id, versions));
+                    }
+                    if let Destination::Server { client, key, actor } = &settings.destination {
+                        for file in attached {
+                            let known = files.journal.as_ref().and_then(|journal| journal.uploaded(&file.version));
+                            let reference = match known {
+                                Some(reference) => reference,
+                                None => {
+                                    let reference = upload(client, key, actor, &file, settings.patience, stop, reached, progress)?;
+                                    if let Some(journal) = &files.journal {
+                                        journal.add_upload(file.version.clone(), &reference)?;
+                                    }
+                                    uploaded += 1;
+                                    reference
+                                }
+                            };
+                            row.values.insert(file.column, Value::from(reference));
+                        }
+                    }
+                }
                 let text = serde_json::to_string(&row.values)?;
                 if text.len() + 2 > MAX_ROW_BYTES {
                     rejects.push(Reject {
@@ -365,7 +468,7 @@ fn process(
                 for column in row.warnings {
                     warnings[column] += 1;
                 }
-                rows.push((number, text));
+                rows.push(Ready { number, text, mark });
             }
             Err(reason) => rejects.push(Reject {
                 number,
@@ -381,8 +484,8 @@ fn process(
             imported = rows.len() as u64;
             if let Some(file) = preview {
                 let mut file = file.lock().map_err(|_| anyhow!("a worker crashed"))?;
-                for (_, row) in &rows {
-                    writeln!(file, "{row}")?;
+                for row in &rows {
+                    writeln!(file, "{}", row.text)?;
                 }
             }
         }
@@ -395,7 +498,7 @@ fn process(
             while !rows.is_empty() {
                 let mut body = String::from("[");
                 let mut count = 0;
-                for (_, row) in rows.iter().take(limit) {
+                for Ready { text: row, .. } in rows.iter().take(limit) {
                     // One row larger than the usual request goes alone
                     if count > 0 && body.len() + row.len() + 2 > REQUEST_BYTES {
                         break;
@@ -415,12 +518,19 @@ fn process(
                 match sent {
                     Sent::Accepted => {
                         imported += count as u64;
-                        rows.drain(..count);
+                        for row in rows.drain(..count) {
+                            if let (Some(journal), Some((id, versions))) = (&files.journal, &row.mark) {
+                                journal.add_row(id, versions)?;
+                            }
+                        }
                         attempt = 0;
                         refusals = 0;
                     }
                     Sent::Rows(errors) => {
                         refusals += 1;
+                        if errors.iter().any(|error| error.message == "is a file of another project") {
+                            bail!("the journal of uploads is of another project: delete it to upload the files again");
+                        }
                         // Every row would fail the same way: the table is not what the plan says
                         if let Some(error) = errors.iter().find(|error| error.message == "is not in the table") {
                             bail!(
@@ -444,7 +554,7 @@ fn process(
                         }
                         // From the end, so that the positions before stay right
                         for (position, reason) in bad.into_iter().rev() {
-                            let (number, _) = rows.remove(position);
+                            let number = rows.remove(position).number;
                             let record = job.records[(number - job.first) as usize].clone();
                             rejects.push(Reject {
                                 number,
@@ -479,9 +589,108 @@ fn process(
         end: job.first + job.records.len() as u64,
         bytes_read: job.bytes_read,
         imported,
+        unchanged,
+        uploaded,
         rejects,
         warnings,
     })
+}
+
+/// A file of a row, before it is uploaded
+struct Attached {
+    column: String,
+    path: PathBuf,
+    version: Version,
+}
+
+/// The files that the values of a row name. An error says why the row cannot be imported: nothing of it is uploaded then.
+fn attached(files: &Files, values: &Map<String, Value>) -> Result<Vec<Attached>, String> {
+    let root = std::path::absolute(&files.root).map_err(|error| error.to_string())?;
+    let folder = root.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let mut result = Vec::new();
+    for column in &files.columns {
+        let Some(relative) = values.get(column).and_then(Value::as_str) else { continue };
+        let path = root.join(relative);
+        let about = std::fs::metadata(&path).map_err(|error| format!("{column}: cannot read the file: {error}"))?;
+        if about.len() == 0 {
+            return Err(format!("{column}: the file is empty"));
+        }
+        if about.len() > MAX_FILE_BYTES {
+            return Err(format!("{column}: the file is larger than 1 GB"));
+        }
+        let modified = about
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_millis() as u64);
+        result.push(Attached {
+            column: column.clone(),
+            path,
+            version: Version {
+                file: format!("{folder}/{relative}"),
+                size: about.len(),
+                modified,
+            },
+        });
+    }
+    Ok(result)
+}
+
+/// What the type of a file is said to be, the console shows pictures and PDF by it
+fn content_type(path: &Path) -> &'static str {
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Tries until the file is on the disk, as long as a batch of rows is tried
+#[allow(clippy::too_many_arguments)]
+fn upload(client: &Client, key: &str, actor: &str, file: &Attached, patience: Duration, stop: &AtomicBool, reached: &AtomicBool, progress: &ProgressBar) -> Result<String> {
+    let mut attempt = 0;
+    let since = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        let answer = client.upload(&file.path, file.version.size, content_type(&file.path), key, actor);
+        attempt += 1;
+        match answer {
+            Uploaded::Stored(reference) => {
+                reached.store(true, Ordering::Relaxed);
+                return Ok(reference);
+            }
+            Uploaded::TooLarge => bail!("the server does not take {}: it is too large", file.version.file),
+            Uploaded::Later(reason) => {
+                // Most likely there is none at all, which no waiting will change
+                if reason.contains("no disk for files") && attempt >= 3 && !reached.load(Ordering::Relaxed) {
+                    bail!("{reason}; add a disk for files in dc0 and run again");
+                }
+                wait(attempt, since, patience, &reason, stop, progress)?;
+            }
+            Uploaded::Unreachable(reason) => {
+                if !reached.load(Ordering::Relaxed) && attempt >= ATTEMPTS {
+                    bail!("cannot upload after {ATTEMPTS} attempts: {reason}");
+                }
+                wait(attempt, since, patience, &reason, stop, progress)?;
+            }
+            Uploaded::Fatal(reason) => bail!("{}: {reason}", file.version.file),
+        }
+    }
 }
 
 /// Before a request is sent again: longer after every attempt, up to a minute. An error once `patience` is over.

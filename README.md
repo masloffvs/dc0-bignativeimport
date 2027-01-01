@@ -7,7 +7,8 @@ column holds, writes the dc0 schema, cleans the values and sends the rows.
 file -> driver -> detector -> plan (you can edit it) -> filters -> dc0
 ```
 
-It reads CSV and its relatives, gzipped or not (`.csv.gz`), and [SQL dumps of Adminer](#sql-dumps-of-adminer).
+It reads CSV and its relatives, gzipped or not (`.csv.gz`), [SQL dumps of Adminer](#sql-dumps-of-adminer) and
+[folders with documents](#folders-with-documents), whose files it uploads.
 
 ## Install
 
@@ -89,6 +90,52 @@ if you want cleaning.
 - A table keeps the names of its columns where dc0 takes them (`userName` stays). Views, triggers, routines, indexes
   and foreign keys are not imported. A table without rows is created empty.
 - A dump without `CREATE TABLE` (data only) has its types guessed from the values.
+
+## Folders with documents
+
+Documents come to be digitized as folders in folders:
+
+```
+scans/
+  ПТС Петров/          1.jpg  2.jpg
+  2026/Паспорт Сидоров/  разворот.pdf
+```
+
+Give the folder instead of a file. The files are uploaded to the disk for files of dc0 and rows point to them:
+
+```sh
+bignativeimport plan scans --project office --table documents   # scans.plan.json next to the folder
+bignativeimport apply scans.plan.json --server http://192.168.1.10 --user admin
+DC0_KEY=dc0_... bignativeimport import scans.plan.json --server http://192.168.1.10
+```
+
+Nothing is recognized here: what the documents say is read by whatever you have set up in dc0, such as a table of
+documents or a flow that starts when a row is added to the table.
+
+| Column | Holds |
+| --- | --- |
+| `folder` | name of the folder of the file, `ПТС Петров`; empty for files lying in `scans` itself |
+| `path` | path of that folder inside `scans`, `2026/Паспорт Сидоров` |
+| `name` | name of the file |
+| `number` | number of the file in its folder, `2.jpg` comes before `10.jpg` |
+| `size` | bytes |
+| `file` | the uploaded file, a column of type `file` |
+
+That is a row for every file, which is what a table of documents reads. `--per folder` makes a row for every folder
+instead, with `folder`, `path`, `count` and the files in `file_1`, `file_2`..., as many as the largest folder has. A
+folder that gets more files than the plan has columns is rejected: run `plan` again.
+
+- To fill a table you already have, edit the plan before `apply`: `target.table`, the `name` of the columns the table
+  calls otherwise, `"skip": true` on those it does not need. A table of documents is made in the console.
+- Running the same command again imports **only new and changed files**. `<plan>.files.ndjson` next to the plan
+  remembers what is uploaded and sent, so keep it. It holds the names of your files. `--restart` sends every row again
+  without uploading the files again.
+- A row is identified by the name of the folder you import, the path inside it and the size of the file (with
+  `--per folder`: by the two paths). Give batches that go to one table different folder names if the folders inside
+  them may be called the same.
+- Empty files and files over 1 GB are rejected, with `--per folder` the whole folder with them. Hidden files,
+  `Thumbs.db`, `desktop.ini`, `~$...`, `__MACOSX` and links are passed over.
+- Archives are not unpacked: unpack them first.
 
 ## What is detected
 
@@ -180,7 +227,7 @@ edit the plan and run again. The file holds your data as it is: treat it as care
 
 The position is saved to `<plan>.state.json` after every batch. An interrupted import continues with the same command;
 the records before the position are read again but not cleaned or sent, which is far faster than importing them was.
-`--restart` starts from the beginning.
+`--restart` starts from the beginning. Folders are different, see [above](#folders-with-documents).
 
 Every row gets an `_id` made of the file and the position of the row, so rows sent twice are merged by dc0 into one (rows
 sent again in another calendar month are not: dc0 merges within a month). If the file changes, all the `_id`s change.
@@ -190,7 +237,7 @@ Set `idFrom` to columns that identify a row, or `uniqueKey`, to update rows from
 
 - **Driver**: a file or folder in `src/driver` that implements `RecordSource`, and a line in `DRIVERS`
   (`src/driver/mod.rs`). It only turns a file into records of strings, a missing value being none. A driver of files
-  with several tables also has a `survey`.
+  with several tables also has a `survey`, one of sources that change between runs an `identity`.
 - **Filter**: a function in `src/filters`, a variant and its name in `Filter` (`src/filters/mod.rs`). Teach the detector
   when to use it in `src/detect.rs`.
 

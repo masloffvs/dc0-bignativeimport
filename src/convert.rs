@@ -1,12 +1,13 @@
 //! A record of the file into a dc0 row. dc0 refuses a whole request for one bad row, so everything it checks
 //! (apps/server/src/projects/rows.ts) is checked here first.
 
-use crate::driver;
+use crate::driver::{self, Identity, Options};
 use crate::filters::Filter;
 use crate::plan::{Column, ColumnType, OnInvalid, Plan};
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 /// Integers that a JSON number carries without rounding
 const MAX_SAFE: i64 = (1 << 53) - 1;
@@ -24,6 +25,8 @@ pub struct Converter {
     id_from: Vec<String>,
     /// An empty text is a value of its own, the driver says what is missing
     explicit_nulls: bool,
+    /// What a record is, for sources that do not keep their records in place
+    identity: Option<(Identity, PathBuf, Options)>,
 }
 
 pub struct Row {
@@ -63,7 +66,14 @@ impl Converter {
             seed,
             id_from,
             explicit_nulls: driver::by_name(&plan.source.driver)?.explicit_nulls,
+            identity: None,
         })
+    }
+
+    /// The `_id` of a row comes from what the record is instead of where it is
+    pub fn identify_by(mut self, identity: Identity, path: &Path, options: &Options) -> Self {
+        self.identity = Some((identity, path.to_path_buf(), options.clone()));
+        self
     }
 
     pub fn warning_columns(&self) -> Vec<&str> {
@@ -116,14 +126,16 @@ impl Converter {
         if values.is_empty() {
             return Err("the row is empty".to_string());
         }
-        values.insert("_id".to_string(), Value::from(self.id(number, &values)));
+        values.insert("_id".to_string(), Value::from(self.id(number, record, &values)));
         Ok(Row { values, warnings })
     }
 
     /// The same row gets the same `_id` every time, so a request sent twice leaves one copy
-    fn id(&self, number: u64, values: &Map<String, Value>) -> String {
+    fn id(&self, number: u64, record: &[Option<String>], values: &Map<String, Value>) -> String {
         let mut hash = Sha256::new_with_prefix(&self.seed);
-        if self.id_from.is_empty() {
+        if let (true, Some((identity, path, options))) = (self.id_from.is_empty(), &self.identity) {
+            hash.update(identity(path, options, record).as_bytes());
+        } else if self.id_from.is_empty() {
             hash.update(number.to_le_bytes());
         } else {
             for name in &self.id_from {
@@ -144,7 +156,8 @@ impl Converter {
 
 fn typed(kind: ColumnType, value: &str) -> Result<Value, &'static str> {
     Ok(match kind {
-        ColumnType::String => Value::from(value),
+        // A path inside the folder, the import puts the uploaded file in its place
+        ColumnType::String | ColumnType::File => Value::from(value),
         ColumnType::Integer => {
             let number: i64 = value.parse().map_err(|_| "must be an integer of 64 bits")?;
             if number.unsigned_abs() <= MAX_SAFE as u64 {

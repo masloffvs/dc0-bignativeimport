@@ -2,6 +2,7 @@
 //! A doubt is resolved towards text that stays as it is: a wrong type loses rows, a wrong filter spoils values.
 //! Columns of a database dump keep the types the database declares and their values are not cleaned.
 
+use crate::driver::folder::{self, Scan};
 use crate::driver::{self, Declared, Driver, Options, RecordSource, Table};
 use crate::filters::{self, DateOrder, Filter, date_order};
 use crate::plan::{Column, ColumnType, OnInvalid, Plan, Source, Target};
@@ -44,6 +45,15 @@ pub fn detect(path: &Path, settings: &Settings) -> Result<Vec<Detection>> {
         Some(name) => driver::by_name(name)?,
         None => driver::for_file(path)?,
     };
+    if settings.options.contains_key("per") && driver.name != folder::DRIVER.name {
+        bail!("--per is for folders");
+    }
+    if driver.name == folder::DRIVER.name {
+        if settings.from.is_some() {
+            bail!("--from-table is for database dumps");
+        }
+        return Ok(vec![of_folder(path, settings, driver)?]);
+    }
     match driver.survey {
         Some(survey) => tables(path, settings, driver, survey(path, &settings.options, settings.sample)?),
         None if settings.from.is_some() => bail!("the {} driver reads one table, --from-table is for database dumps", driver.name),
@@ -91,6 +101,103 @@ fn flat(path: &Path, settings: &Settings, driver: &Driver) -> Result<Detection> 
         examples,
         sampled,
         rows: None,
+    })
+}
+
+/// Documents over 50 MB are not read by the documents integration of dc0
+const READ_BYTES: u64 = 50 * 1024 * 1024;
+
+/// A folder of folders. Nothing is guessed: what its columns hold is known, and no value is cleaned.
+fn of_folder(path: &Path, settings: &Settings, driver: &Driver) -> Result<Detection> {
+    // So that "." has a name, and the plan finds the folder from elsewhere
+    let path = &std::path::absolute(path)?;
+    let Scan { folders, skipped } = folder::scan(path)?;
+    if folders.is_empty() {
+        bail!("there are no files in {}", path.display());
+    }
+    let mut source = (driver.open)(path, &settings.options)?;
+    let headers = source.headers().to_vec();
+    let options = source.options();
+
+    let mut samples: Vec<Vec<String>> = vec![Vec::new(); headers.len()];
+    let mut record = Vec::new();
+    let mut records = 0u64;
+    while source.next_record(&mut record)? {
+        records += 1;
+        for (values, value) in samples.iter_mut().zip(&record) {
+            if let Some(value) = value.as_ref().filter(|_| values.len() < 3) {
+                values.push(value.clone());
+            }
+        }
+    }
+
+    let mut columns = Vec::new();
+    let mut examples = Vec::new();
+    for (index, header) in headers.iter().enumerate() {
+        let (kind, semantic) = match header.as_str() {
+            "folder" => (ColumnType::String, "name of the folder"),
+            "path" => (ColumnType::String, "path of the folder"),
+            "name" => (ColumnType::String, "name of the file"),
+            "number" => (ColumnType::Integer, "number of the file in its folder"),
+            "count" => (ColumnType::Integer, "files in the folder"),
+            "size" => (ColumnType::Integer, "bytes"),
+            _ => (ColumnType::File, "the file itself"),
+        };
+        columns.push(Column {
+            source: header.clone(),
+            index,
+            name: header.clone(),
+            kind,
+            semantic: semantic.to_string(),
+            // Every row has the first of its files
+            required: header == "file" || header == "file_1",
+            filters: Vec::new(),
+            on_invalid: OnInvalid::Reject,
+            skip: false,
+        });
+        examples.push(samples[index].iter().map(|value| (value.clone(), Some(value.clone()))).collect());
+    }
+
+    let files: Vec<(&str, u64)> = folders.iter().flat_map(|folder| &folder.files).map(|(name, size)| (name.as_str(), *size)).collect();
+    let bytes: u64 = files.iter().map(|(_, size)| size).sum();
+    let mut notes = vec![format!("{} files in {} folders, {:.1} MB", files.len(), folders.len(), bytes as f64 / 1_048_576.0)];
+    let loose = folders.iter().find(|folder| folder.path.is_empty()).map_or(0, |folder| folder.files.len());
+    if loose > 0 && loose < files.len() {
+        notes.push(format!("{loose} file(s) lie in the folder itself, not in a subfolder: their \"folder\" is empty"));
+    }
+    if skipped > 0 {
+        notes.push(format!("{skipped} hidden or system file(s) and link(s) are not imported"));
+    }
+    let empty = files.iter().filter(|(_, size)| *size == 0).count();
+    if empty > 0 {
+        notes.push(format!("{empty} file(s) are empty and will be rejected"));
+    }
+    let large = files.iter().filter(|(_, size)| *size > READ_BYTES).count();
+    if large > 0 {
+        notes.push(format!("{large} file(s) are larger than 50 MB: the documents integration of dc0 does not read them"));
+    }
+    let other = files
+        .iter()
+        .filter(|(name, _)| {
+            let extension = name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).unwrap_or_default();
+            !["jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif", "pdf"].contains(&extension.as_str())
+        })
+        .count();
+    if other > 0 {
+        notes.push(format!("{other} file(s) are neither pictures nor PDF, they are uploaded like the rest"));
+    }
+    notes.push("a run again imports only new and changed files, the \"<plan>.files.ndjson\" next to the plan remembers the rest".to_string());
+
+    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("import");
+    let table = settings.table.clone().unwrap_or_else(|| identifier(name, "documents").to_ascii_lowercase());
+    let plan = plan(path, settings, driver, options, table, columns, &mut notes)?;
+    plan.validate()?;
+    Ok(Detection {
+        plan,
+        notes,
+        examples,
+        sampled: records as usize,
+        rows: Some(records),
     })
 }
 

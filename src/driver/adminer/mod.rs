@@ -24,6 +24,7 @@ pub const DRIVER: Driver = Driver {
     explicit_nulls: true,
     open,
     survey: Some(survey),
+    identity: None,
 };
 
 struct Counting {

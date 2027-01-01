@@ -24,6 +24,8 @@ pub enum ColumnType {
     /// A list: the value is split by `;`
     Strings,
     Json,
+    /// A file of the imported folder: it is uploaded, and the row gets what dc0 answers
+    File,
 }
 
 /// What to do with a value that a filter or the type refuses
@@ -149,6 +151,10 @@ impl Plan {
             }
             if !names.insert(name.to_ascii_lowercase()) {
                 bail!("column \"{name}\" is there twice (the case does not matter)");
+            }
+            // The value of such a column names a file of this computer to upload: only a scan of the folder may give it
+            if column.kind == ColumnType::File && (self.source.driver != "folder" || !column.filters.is_empty() || !column.source.starts_with("file")) {
+                bail!("column \"{name}\": \"file\" is only for the file columns of a folder, without filters");
             }
             if column.on_invalid == OnInvalid::Keep && column.kind != ColumnType::String {
                 bail!("column \"{name}\": \"onInvalid\": \"keep\" works only for string columns");

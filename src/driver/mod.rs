@@ -4,6 +4,7 @@
 
 mod adminer;
 mod csv;
+pub mod folder;
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value};
@@ -24,6 +25,10 @@ pub trait RecordSource: Send {
     }
     /// How far into the file we are, for the progress bar
     fn bytes_read(&self) -> u64;
+    /// What `bytes_read` counts up to, when it is not the size of the file
+    fn size(&self) -> Option<u64> {
+        None
+    }
     /// The settings the file was opened with, detected ones included
     fn options(&self) -> Options;
 }
@@ -63,9 +68,15 @@ pub struct Driver {
     pub open: fn(&Path, &Options) -> Result<Box<dyn RecordSource>>,
     /// Only for files with several tables: all of them with their first records, in one pass
     pub survey: Option<Survey>,
+    /// Only for sources that change between runs: what a record is, whatever its position. What was imported is then
+    /// remembered by record, not by position.
+    pub identity: Option<Identity>,
 }
 
-pub const DRIVERS: &[Driver] = &[csv::DRIVER, adminer::DRIVER];
+/// The imported path, the options and the record
+pub type Identity = fn(&Path, &Options, &[Option<String>]) -> String;
+
+pub const DRIVERS: &[Driver] = &[csv::DRIVER, adminer::DRIVER, folder::DRIVER];
 
 pub fn by_name(name: &str) -> Result<&'static Driver> {
     match DRIVERS.iter().find(|driver| driver.name == name) {
@@ -75,6 +86,9 @@ pub fn by_name(name: &str) -> Result<&'static Driver> {
 }
 
 pub fn for_file(path: &Path) -> Result<&'static Driver> {
+    if path.is_dir() {
+        return Ok(&folder::DRIVER);
+    }
     let name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
     let fits = |extension: &&str| name.strip_suffix(extension).is_some_and(|stem| stem.ends_with('.'));
     match DRIVERS.iter().find(|driver| driver.extensions.iter().any(fits)) {
