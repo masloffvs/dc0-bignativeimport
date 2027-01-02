@@ -7,6 +7,7 @@ use crate::convert::Converter;
 use crate::driver::{self, RecordSource};
 use crate::journal::{Journal, Version, digest};
 use crate::plan::{ColumnType, Plan, write_json};
+use crate::servers;
 use anyhow::{Context, Result, anyhow, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
@@ -82,12 +83,32 @@ pub struct Summary {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct State {
+    /// Where the rows went; states of before this was kept have none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
     file: String,
     plan: String,
     next_record: u64,
     imported: u64,
     rejected: u64,
     completed: bool,
+}
+
+/// The part of a file name that stands for a server
+pub fn server_tag(server: &str) -> String {
+    let address = server.split_once("://").map_or(server, |(_, rest)| rest).trim_end_matches('/').trim_end_matches("/api");
+    let tag: String = address
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '.' { c } else { '-' })
+        .collect();
+    tag.trim_matches(['-', '.']).to_string()
+}
+
+/// Whether a saved position is of an import to another server. It must not be lost, nor taken for this one
+pub fn of_another_server(state: &Path, server: &str) -> bool {
+    let saved = std::fs::read(state).ok().and_then(|text| serde_json::from_slice::<State>(&text).ok());
+    saved.and_then(|state| state.server).is_some_and(|saved| !servers::same_url(&saved, server))
 }
 
 /// Size, start and end of the file: enough to notice that it is another one, without reading gigabytes twice
@@ -184,6 +205,7 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
     };
     let start = previous.as_ref().map_or(0, |state| state.next_record);
     let mut state = previous.unwrap_or(State {
+        server: None,
         file: fingerprint,
         plan: plan_hash,
         next_record: 0,
@@ -191,6 +213,9 @@ pub fn run(plan: &Plan, path: &Path, settings: &Settings) -> Result<Summary> {
         rejected: 0,
         completed: false,
     });
+    if let Destination::Server { client, .. } = &settings.destination {
+        state.server = Some(client.address().to_string());
+    }
     let mut summary = Summary {
         skipped: start,
         ..Default::default()
@@ -773,5 +798,27 @@ impl Rejects {
             writer.flush()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_of_another_server_is_told_apart() {
+        assert_eq!(server_tag("http://192.168.1.10/"), "192.168.1.10");
+        assert_eq!(server_tag("https://DC0.local:8443/api"), "dc0.local-8443");
+        let file = std::env::temp_dir().join(format!("bignativeimport-state-{}.json", std::process::id()));
+        let mut state = serde_json::json!({ "file": "f", "plan": "p", "nextRecord": 1, "imported": 1, "rejected": 0, "completed": true });
+        // A state from before the server was kept belongs to whoever asks, and no state to nobody
+        std::fs::write(&file, state.to_string()).unwrap();
+        assert!(!of_another_server(&file, "http://one"));
+        state["server"] = "http://one".into();
+        std::fs::write(&file, state.to_string()).unwrap();
+        assert!(!of_another_server(&file, "http://ONE/"));
+        assert!(of_another_server(&file, "http://two"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(!of_another_server(&file, "http://two"));
     }
 }

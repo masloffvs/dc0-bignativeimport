@@ -31,6 +31,7 @@ The binary is `target/release/bignativeimport`.
 bignativeimport plan contacts.csv --project crm --table contacts
 
 # 2. Create the project and the table (asks for your dc0 password, prints the project key once)
+#    With a saved server (below) --server, --user and the key are not needed
 bignativeimport apply contacts.plan.json --server http://192.168.1.10 --user admin
 
 # 3. Check everything without sending anything, then import
@@ -48,7 +49,30 @@ Instead of step 2 you can upload `contacts.schema.json` with **Import from JSON*
 | `DC0_SERVER` | `--server` |
 | `DC0_KEY` | `--key` |
 | `DC0_USER` | `--user` |
-| `DC0_PASSWORD` | the password prompt of `apply` |
+| `DC0_PASSWORD` | the password prompt of `apply` and `server add` |
+
+What is given on the command line or in a variable wins over what is saved.
+
+## Saved servers
+
+Save a server once and neither the password nor the key of a project is asked again:
+
+```sh
+bignativeimport server add http://192.168.1.10 --user admin --name home   # asks the password and checks it
+bignativeimport apply contacts.plan.json      # signs in by itself and saves the key it issues
+bignativeimport import contacts.plan.json     # takes that key
+```
+
+With one saved server it is used; with several you are asked which one, every time: nothing is picked for you.
+`--server` takes a saved name or an address. `apply` to a server that is not saved offers to save it. A key of a project
+that already had one is asked at the first `import` and saved, or given with `server key home <project>`.
+`server list` shows what is saved, `server remove home` forgets it. A password changed in the console is asked again.
+Without a terminal (a script, a scheduled task) nothing is asked: name the server with `--server` if several are saved.
+
+Passwords and keys are in `%APPDATA%\bignativeimport\servers.json`, elsewhere in `~/.config/bignativeimport/`;
+`BIGNATIVEIMPORT_SERVERS` names another file. On Windows they are sealed with DPAPI: only your account on this machine
+can read them. Elsewhere they are **written as they are**, in a file that only you may read: on a shared machine, or if
+root is not to be trusted, do not save them and use the variables below.
 
 ## SQL dumps of Adminer
 
@@ -263,6 +287,7 @@ edit the plan and run again. The file holds your data as it is: treat it as care
 The position is saved to `<plan>.state.json` after every batch. An interrupted import continues with the same command;
 the records before the position are read again but not cleaned or sent, which is far faster than importing them was.
 `--restart` starts from the beginning. Folders are different, see [above](#folders-with-documents).
+The same plan sent to another server has a position and rejects of its own: `<plan>.<server>.state.json`.
 
 Every row gets an `_id` made of the file and the position of the row, so rows sent twice are merged by dc0 into one (rows
 sent again in another calendar month are not: dc0 merges within a month). If the file changes, all the `_id`s change.

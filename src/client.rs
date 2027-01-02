@@ -42,6 +42,18 @@ pub enum Uploaded {
     Fatal(String),
 }
 
+/// The one failure of a sign-in that another password can mend
+#[derive(Debug)]
+pub struct WrongPassword;
+
+impl std::fmt::Display for WrongPassword {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("wrong name or password")
+    }
+}
+
+impl std::error::Error for WrongPassword {}
+
 pub struct Client {
     agent: Agent,
     base: String,
@@ -143,6 +155,16 @@ impl Client {
         }
     }
 
+    /// Whether the server takes this key for rows; none when it does not say. Nothing is written: a request without
+    /// rows is refused, and the key is looked at first
+    pub fn check_key(&self, table: &str, key: &str, actor: &str) -> Option<bool> {
+        match self.ingest(table, key, actor, b"[]") {
+            Sent::Fatal(message) if message.starts_with("HTTP 401") => Some(false),
+            Sent::Fatal(message) if message.starts_with("HTTP 400") => Some(true),
+            _ => None,
+        }
+    }
+
     /// Signs in and returns the session cookie
     pub fn sign_in(&self, name: &str, password: &str) -> Result<String> {
         let response = self
@@ -153,7 +175,7 @@ impl Client {
             .context("cannot reach the server")?;
         match response.status().as_u16() {
             200 => {}
-            401 => bail!("wrong name or password"),
+            401 => bail!(WrongPassword),
             429 => bail!("too many sign-in attempts, wait a minute"),
             status => bail!("sign-in failed: HTTP {status}"),
         }

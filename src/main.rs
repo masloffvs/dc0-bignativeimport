@@ -1,11 +1,15 @@
-use anyhow::{Context, Result, bail};
+mod access;
+
+use anyhow::{Result, bail};
 use bignativeimport::client::Client;
 use bignativeimport::detect::{self, Detection};
 use bignativeimport::driver::Options;
 use bignativeimport::import::{self, Destination};
 use bignativeimport::plan::{Plan, write_json};
+use bignativeimport::servers::{self, Servers};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -44,16 +48,21 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Save servers of dc0 with their passwords and keys, to sign in once
+    Server {
+        #[command(subcommand)]
+        action: ServerAction,
+    },
     /// Create the project, tables and columns of plans in dc0 (asks for your login)
     Apply {
         #[arg(required = true)]
         plans: Vec<PathBuf>,
-        /// Address of dc0, such as http://192.168.1.10
+        /// Address of dc0, such as http://192.168.1.10, or the name of a saved server [default: the saved one, or a choice of them]
         #[arg(long, env = "DC0_SERVER")]
-        server: String,
-        /// Your name in the dc0 console; the password is asked, or read from DC0_PASSWORD
+        server: Option<String>,
+        /// Your name in the dc0 console; the password is the saved one, read from DC0_PASSWORD, or asked
         #[arg(long, env = "DC0_USER")]
-        user: String,
+        user: Option<String>,
         /// Do not ask for confirmation
         #[arg(short, long)]
         yes: bool,
@@ -66,11 +75,12 @@ enum Command {
         /// Import this file or folder instead of the one named in the plan
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Address of dc0, such as http://192.168.1.10
-        #[arg(long, env = "DC0_SERVER", required_unless_present = "dry_run")]
+        /// Address of dc0, such as http://192.168.1.10, or the name of a saved server [default: the saved one, or a choice of them]
+        #[arg(long, env = "DC0_SERVER")]
         server: Option<String>,
-        /// Project key; better given in the environment than on the command line
-        #[arg(long, env = "DC0_KEY", hide_env_values = true, required_unless_present = "dry_run")]
+        /// Project key; better saved with the server or given in the environment than on the command line [default: the
+        /// saved one, or asked]
+        #[arg(long, env = "DC0_KEY", hide_env_values = true)]
         key: Option<String>,
         /// Recorded as who created the rows
         #[arg(long, default_value = "bignativeimport")]
@@ -97,6 +107,27 @@ enum Command {
         #[arg(short, long)]
         quiet: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ServerAction {
+    /// Sign in once and save the server; for a saved one it sets the new password
+    Add {
+        /// Such as http://192.168.1.10
+        url: Option<String>,
+        /// Your name in the dc0 console; the password is asked, or read from DC0_PASSWORD
+        #[arg(long, env = "DC0_USER")]
+        user: Option<String>,
+        /// What to call it [default: its host]
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Show the saved servers, without their passwords and keys
+    List,
+    /// Forget a server with its password and keys
+    Remove { name: String },
+    /// Save the key of a project of a saved server; it is asked, or read from DC0_KEY. `apply` saves the keys it issues
+    Key { name: String, project: String },
 }
 
 #[derive(Args)]
@@ -196,7 +227,8 @@ fn run(command: Command) -> Result<()> {
             write_json(&out, &Plan::load(&plan)?.manifest())?;
             println!("Schema: {}", out.display());
         }
-        Command::Apply { plans, server, user, yes } => apply(&load(&plans)?, &server, &user, yes)?,
+        Command::Server { action } => manage(action)?,
+        Command::Apply { plans, server, user, yes } => apply(&load(&plans)?, server.as_deref(), user.as_deref(), yes)?,
         Command::Import {
             plans,
             file,
@@ -219,28 +251,52 @@ fn run(command: Command) -> Result<()> {
             if actor.is_empty() || actor.len() > 128 || !actor.bytes().all(|byte| byte.is_ascii_graphic()) {
                 bail!("--actor takes 1 to 128 visible ASCII characters without spaces");
             }
-            for (plan_path, plan) in plans.iter().zip(load(&plans)?) {
-                let file = file.clone().unwrap_or_else(|| PathBuf::from(&plan.source.path));
-                if !file.exists() {
-                    bail!("{} is not there; give the file with --file", file.display());
+            let loaded = load(&plans)?;
+            let files: Vec<PathBuf> = loaded.iter().map(|plan| file.clone().unwrap_or_else(|| PathBuf::from(&plan.source.path))).collect();
+            if let Some(file) = files.iter().find(|file| !file.exists()) {
+                bail!("{} is not there; give the file with --file", file.display());
+            }
+            let target = if dry_run { None } else { Some(access::target(server.as_deref(), None)?) };
+            // Every key before the first row: a long import must not stop halfway to ask for one
+            let mut keys = BTreeMap::new();
+            if let Some(target) = &target {
+                let client = Client::new(&target.url)?;
+                for plan in &loaded {
+                    let project = plan.target.project.trim();
+                    if !keys.contains_key(project) {
+                        let key = match &key {
+                            Some(key) => key.clone(),
+                            None => access::project_key(&client, target, project, &plan.target.table, &actor)?,
+                        };
+                        keys.insert(project.to_string(), key);
+                    }
                 }
-                let destination = match (dry_run, &server, &key) {
-                    (true, ..) => Destination::DryRun(preview.clone()),
-                    (false, Some(server), Some(key)) => Destination::Server {
-                        client: Client::new(server)?,
-                        key: key.clone(),
+            }
+            for ((plan_path, plan), file) in plans.iter().zip(loaded).zip(files) {
+                let destination = match &target {
+                    None => Destination::DryRun(preview.clone()),
+                    Some(target) => Destination::Server {
+                        client: Client::new(&target.url)?,
+                        key: keys[plan.target.project.trim()].clone(),
                         actor: actor.clone(),
                     },
-                    _ => bail!("--server and --key are needed"),
                 };
-                let rejects = sibling(plan_path, if dry_run { "dry-run.rejects.csv" } else { "rejects.csv" });
+                // `<plan>.state.json` is of the first server the plan went to, another one gets files of its own
+                let mut own = String::new();
+                if let Some(target) = &target {
+                    let tagged = format!("{}.", import::server_tag(&target.url));
+                    if sibling(plan_path, &format!("{tagged}state.json")).exists() || import::of_another_server(&sibling(plan_path, "state.json"), &target.url) {
+                        own = tagged;
+                    }
+                }
+                let rejects = sibling(plan_path, &if dry_run { "dry-run.rejects.csv".to_string() } else { format!("{own}rejects.csv") });
                 let settings = import::Settings {
                     destination,
                     batch_size,
                     jobs,
                     patience: Duration::from_secs(wait_hours.saturating_mul(3600)),
                     rejects: rejects.clone(),
-                    state: (!dry_run).then(|| sibling(plan_path, "state.json")),
+                    state: (!dry_run).then(|| sibling(plan_path, &format!("{own}state.json"))),
                     journal: (!dry_run).then(|| sibling(plan_path, "files.ndjson")),
                     restart,
                     skip_completed: several,
@@ -314,8 +370,11 @@ fn write_plans(detect: &Detect, out: Option<PathBuf>, force: bool) -> Result<()>
     let list: Vec<String> = paths.iter().map(|path| argument(&path.display().to_string())).collect();
     let list = list.join(" ");
     println!("\nCheck the plan{}, then:", if several { "s" } else { "" });
-    println!("  apply {list} --server <url> --user <name>");
-    println!("  import {list} --server <url>");
+    println!("  apply {list}");
+    println!("  import {list}");
+    if Servers::load().is_ok_and(|saved| saved.servers.is_empty()) {
+        println!("with --server <url> (and --user <name> for apply), or save a server once: server add <url>");
+    }
     Ok(())
 }
 
@@ -421,22 +480,102 @@ fn manifests(plans: &[Plan]) -> Vec<Value> {
         .collect()
 }
 
-fn apply(plans: &[Plan], server: &str, user: &str, yes: bool) -> Result<()> {
-    let client = Client::new(server)?;
-    if server.starts_with("http://") {
+fn manage(action: ServerAction) -> Result<()> {
+    match action {
+        ServerAction::Add { url, user, name } => {
+            let url = match url {
+                Some(url) => url,
+                None if access::interactive() => access::ask("Address of dc0, such as http://192.168.1.10: ")?,
+                None => bail!("give the address of dc0"),
+            };
+            let client = Client::new(&url)?;
+            let url = client.address().to_string();
+            warn_open(&url);
+            let user = match user {
+                Some(user) => user,
+                None if access::interactive() => access::ask("Your name in the dc0 console: ")?,
+                None => bail!("give your name in the dc0 console with --user"),
+            };
+            let password = match std::env::var("DC0_PASSWORD") {
+                Ok(password) => password,
+                Err(_) => access::ask_secret(&format!("Password of {user}: "))?,
+            };
+            // Only what works is saved
+            let cookie = client.sign_in(&user, &password)?;
+            client.sign_out(&cookie);
+            let mut saved = Servers::load()?;
+            let name = saved.add(name.as_deref(), &url, &user, &password)?;
+            saved.save()?;
+            println!("Saved \"{name}\" in {}", servers::path()?.display());
+        }
+        ServerAction::List => {
+            let saved = Servers::load()?;
+            if saved.servers.is_empty() {
+                println!("No saved servers: server add <url>");
+            }
+            for server in &saved.servers {
+                println!("{}  {} ({})", server.name, server.url, server.user);
+                if !server.keys.is_empty() {
+                    let projects: Vec<&str> = server.keys.keys().map(String::as_str).collect();
+                    println!("    keys of: {}", projects.join(", "));
+                }
+            }
+        }
+        ServerAction::Remove { name } => {
+            let mut saved = Servers::load()?;
+            if !saved.remove(&name) {
+                bail!("no saved server \"{name}\"");
+            }
+            saved.save()?;
+            println!("Forgotten: {name}");
+        }
+        ServerAction::Key { name, project } => {
+            let mut saved = Servers::load()?;
+            if saved.get(&name).is_none() {
+                bail!("no saved server \"{name}\", see: server list");
+            }
+            let key = match std::env::var("DC0_KEY") {
+                Ok(key) => key,
+                Err(_) => access::ask_secret(&format!("Key of the project \"{project}\": "))?,
+            };
+            let key = key.trim();
+            if !key.starts_with("dc0_") {
+                bail!("a project key starts with dc0_");
+            }
+            saved.set_key(&name, &project, key)?;
+            saved.save()?;
+            println!("Saved the key of \"{project}\" for \"{name}\"");
+        }
+    }
+    Ok(())
+}
+
+fn warn_open(url: &str) {
+    if url.starts_with("http://") {
         eprintln!("warning: the address is not https, the password travels in the open");
     }
-    let password = match std::env::var("DC0_PASSWORD") {
-        Ok(password) => password,
-        Err(_) => rpassword::prompt_password(format!("Password of {user}: ")).context("cannot read the password; set DC0_PASSWORD")?,
-    };
-    let cookie = client.sign_in(user, &password)?;
-    let result = apply_signed_in(&manifests(plans), &client, &cookie, yes);
-    client.sign_out(&cookie);
+}
+
+fn apply(plans: &[Plan], server: Option<&str>, user: Option<&str>, yes: bool) -> Result<()> {
+    let target = access::target(server, user)?;
+    let client = Client::new(&target.url)?;
+    warn_open(&target.url);
+    let signed = access::sign_in(&client, &target, user)?;
+    let result = (|| {
+        let mut saved = target.saved.as_ref().map(|server| server.name.clone());
+        if let Some((user, password)) = &signed.fresh
+            && !yes
+        {
+            saved = access::remember(client.address(), user, password)?;
+        }
+        apply_signed_in(&manifests(plans), &client, &signed.cookie, saved.as_deref(), yes)
+    })();
+    client.sign_out(&signed.cookie);
     result
 }
 
-fn apply_signed_in(manifests: &[Value], client: &Client, cookie: &str, yes: bool) -> Result<()> {
+/// `saved` is the name of the server if it is one of the saved, where issued keys go
+fn apply_signed_in(manifests: &[Value], client: &Client, cookie: &str, saved: Option<&str>, yes: bool) -> Result<()> {
     let mut changed = Vec::new();
     for manifest in manifests {
         if preview(manifest, client, cookie)? > 0 {
@@ -465,12 +604,16 @@ fn apply_signed_in(manifests: &[Value], client: &Client, cookie: &str, yes: bool
         if let Some(key) = result["projectKey"].as_str() {
             issued = true;
             let project = manifest["project"].as_str().unwrap_or_default();
-            println!("\nKey of the project \"{project}\", shown only now:\n  {key}\nPut it into DC0_KEY for the import.");
+            println!("\nKey of the project \"{project}\", shown only now:\n  {key}");
+            match saved {
+                Some(server) if access::save_key(server, project, key) => println!("Saved for \"{server}\", import will use it."),
+                _ => println!("Put it into DC0_KEY for the import."),
+            }
         }
     }
     println!("Done.");
     if !issued {
-        println!("No new project key was issued, use the one of the project for the import.");
+        println!("No new project key was issued, import takes the saved one or asks for it.");
     }
     Ok(())
 }
