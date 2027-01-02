@@ -2,13 +2,16 @@
 
 use super::Invalid;
 use crate::text::translit;
+use std::borrow::Cow;
 
 const ERROR: Invalid = "is not a number";
 
 /// Canonical form: `-1234.56`. Thousands must be grouped by three, so `1,23` is never read as 123.
 pub fn to_number(value: &str, decimal: char) -> Result<String, Invalid> {
     let mut text = value.trim().trim_matches(['$', '€', '£', '¥', '₽']).trim().to_string();
-    for currency in ["руб.", "руб", "р.", "rub", "usd", "eur"] {
+    // A number that ends with a digit has no name of a currency after it
+    let named = !text.ends_with(|c: char| c.is_ascii_digit());
+    for currency in ["руб.", "руб", "р.", "rub", "usd", "eur"].into_iter().filter(|_| named) {
         let start = text.len().checked_sub(currency.len());
         if let Some(start) = start
             && text.is_char_boundary(start)
@@ -31,13 +34,18 @@ pub fn to_number(value: &str, decimal: char) -> Result<String, Invalid> {
         Some((whole, fraction)) => (whole, Some(fraction)),
         None => (text, None),
     };
-    let other = if decimal == '.' { ',' } else { '.' };
-    let groups: Vec<&str> = whole.split([' ', '\u{a0}', '\u{202f}', '\'', other]).collect();
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    if !groups.iter().all(|group| digits(group)) || (groups.len() > 1 && (groups[0].len() > 3 || groups[1..].iter().any(|group| group.len() != 3))) {
-        return Err(ERROR);
-    }
-    let whole = groups.concat();
+    // Most numbers are not grouped, and taking one apart costs far more than reading it
+    let whole = if digits(whole) {
+        Cow::Borrowed(whole)
+    } else {
+        let other = if decimal == '.' { ',' } else { '.' };
+        let groups: Vec<&str> = whole.split([' ', '\u{a0}', '\u{202f}', '\'', other]).collect();
+        if !groups.iter().all(|group| digits(group)) || (groups.len() > 1 && (groups[0].len() > 3 || groups[1..].iter().any(|group| group.len() != 3))) {
+            return Err(ERROR);
+        }
+        Cow::Owned(groups.concat())
+    };
     match fraction {
         None => Ok(format!("{sign}{whole}")),
         Some(fraction) if digits(fraction) => Ok(format!("{sign}{whole}.{fraction}")),

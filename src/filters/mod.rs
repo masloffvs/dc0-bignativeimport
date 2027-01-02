@@ -87,13 +87,22 @@ impl Filter {
         })
     }
 
+    /// Whether the value can be refused: then the one before is worth keeping
+    pub fn can_fail(&self) -> bool {
+        matches!(self, Self::Phone(_) | Self::Email | Self::Integer(_) | Self::Number(_) | Self::Boolean | Self::Date(..))
+    }
+
+    /// Most values of a large file are clean already: they are given back as they came, without a copy
     pub fn apply(&self, value: String) -> Result<Option<String>, Invalid> {
         Ok(Some(match self {
+            Self::Trim if value.trim().len() == value.len() && !value.contains(is_invisible) => value,
             Self::Trim => value.chars().filter(|&c| !is_invisible(c)).collect::<String>().trim().to_string(),
+            Self::Spaces if is_spaced(&value) => value,
             Self::Spaces => value.split_whitespace().collect::<Vec<_>>().join(" "),
             Self::Nulls => return Ok((!is_null(&value)).then_some(value)),
             Self::Lower => value.to_lowercase(),
             Self::Upper => value.to_uppercase(),
+            Self::Name | Self::Title if name::is_cased(&value) => value,
             Self::Name => name::person(&value),
             Self::Title => name::title(&value),
             Self::Phone(region) => phone::e164(&value, *region)?,
@@ -104,6 +113,19 @@ impl Filter {
             Self::Date(order, offset) => to_iso(&value, *order, *offset)?,
         }))
     }
+}
+
+/// Whether the words are already separated by single spaces and nothing else
+fn is_spaced(value: &str) -> bool {
+    let mut after_space = true;
+    for c in value.chars() {
+        let space = c.is_whitespace();
+        if space && (c != ' ' || after_space) {
+            return false;
+        }
+        after_space = space;
+    }
+    value.is_empty() || !after_space
 }
 
 /// Control characters other than line breaks and tabs, zero-width characters, the byte order mark
@@ -157,6 +179,36 @@ mod tests {
         assert_eq!(run("email", " <John.Doe@Example.COM>; "), Ok(Some("john.doe@example.com".into())));
         assert!(run("email", "john at example.com").is_err());
         assert_eq!(run("boolean", "Да"), Ok(Some("true".into())));
+    }
+
+    #[test]
+    fn a_value_given_back_as_it_came_is_what_cleaning_would_have_made() {
+        let values = [
+            "",
+            " ",
+            "a",
+            " a ",
+            "a ",
+            "a  b",
+            "a b",
+            "a\tb",
+            "a\u{a0}b",
+            "\u{feff}a",
+            "a\u{200b}",
+            "Анна Петрова",
+            "АННА петрова",
+            "McDonald",
+            "Ǆ ǅ",
+            "ΟΔΟΣ Οδος",
+        ];
+        for value in values {
+            let trimmed = value.chars().filter(|&c| !is_invisible(c)).collect::<String>().trim().to_string();
+            let spaced = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(run("trim", value), Ok(Some(trimmed)), "{value:?}");
+            assert_eq!(run("spaces", value), Ok(Some(spaced)), "{value:?}");
+            assert_eq!(run("name", value), Ok(Some(name::person(value))), "{value:?}");
+            assert_eq!(run("title", value), Ok(Some(name::title(value))), "{value:?}");
+        }
     }
 
     #[test]

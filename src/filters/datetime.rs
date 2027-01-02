@@ -43,8 +43,10 @@ struct Parts {
 
 fn split_date(date: &str) -> Option<Parts> {
     let separator = date.chars().find(|c| matches!(c, '.' | '/' | '-'))?;
-    let parts: Vec<&str> = date.split(separator).collect();
-    let [first, second, third] = parts[..] else { return None };
+    let mut parts = date.split(separator);
+    let (Some(first), Some(second), Some(third), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
     let number = |part: &str| -> Option<(u32, usize)> {
         (matches!(part.len(), 1 | 2 | 4) && part.bytes().all(|byte| byte.is_ascii_digit())).then(|| Some((part.parse().ok()?, part.len())))?
     };
@@ -97,7 +99,9 @@ pub fn to_iso(value: &str, order: DateOrder, offset: i32) -> Result<String, Inva
     if !(1900..2299).contains(&date.year()) {
         return Err("must be between the years 1900 and 2299");
     }
-    let Some(time) = time else { return Ok(date.format("%Y-%m-%d").to_string()) };
+    // Not `date.format`, which reads its pattern again for every row. The years here have four digits
+    let date = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+    let Some(time) = time else { return Ok(date) };
 
     let (clock, zone) = match time.find(['Z', 'z', '+', '-']) {
         Some(at) => (time[..at].trim_end(), Some(offset_minutes(&time[at..]).ok_or(ERROR)?)),
@@ -126,8 +130,7 @@ pub fn to_iso(value: &str, order: DateOrder, offset: i32) -> Result<String, Inva
     let zone = zone.unwrap_or(offset);
     let sign = if zone < 0 { '-' } else { '+' };
     Ok(format!(
-        "{}T{hours:02}:{minutes:02}:{seconds:02}{fraction}{sign}{:02}:{:02}",
-        date.format("%Y-%m-%d"),
+        "{date}T{hours:02}:{minutes:02}:{seconds:02}{fraction}{sign}{:02}:{:02}",
         zone.abs() / 60,
         zone.abs() % 60
     ))

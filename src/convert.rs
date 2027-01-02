@@ -93,7 +93,7 @@ impl Converter {
             let mut problem = None;
             for filter in filters {
                 let Some(current) = value.take() else { break };
-                let before = (column.on_invalid == OnInvalid::Keep).then(|| current.clone());
+                let before = (column.on_invalid == OnInvalid::Keep && filter.can_fail()).then(|| current.clone());
                 match filter.apply(current) {
                     Ok(next) => value = next,
                     Err(error) => {
@@ -193,8 +193,22 @@ fn is_iso(value: &str) -> bool {
     let date_only = value.len() == 10;
     let date = value
         .get(..10)
-        .is_some_and(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok_and(|date| (1900..2299).contains(&chrono::Datelike::year(&date))));
+        .is_some_and(|date| parse_day(date).is_some_and(|date| (1900..2299).contains(&chrono::Datelike::year(&date))));
     date && (date_only || chrono::DateTime::parse_from_rfc3339(value).is_ok())
+}
+
+/// As `%Y-%m-%d` of chrono reads it; the usual writing is read here, without going through a pattern for every row
+fn parse_day(date: &str) -> Option<chrono::NaiveDate> {
+    let bytes = date.as_bytes();
+    let usual = bytes.len() == 10
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(at, byte)| if at == 4 || at == 7 { *byte == b'-' } else { byte.is_ascii_digit() });
+    if !usual {
+        return chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok();
+    }
+    chrono::NaiveDate::from_ymd_opt(date[..4].parse().ok()?, date[5..7].parse().ok()?, date[8..].parse().ok()?)
 }
 
 #[cfg(test)]

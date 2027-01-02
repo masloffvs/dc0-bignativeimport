@@ -1,6 +1,6 @@
 use super::Invalid;
+use phonenumber::country;
 use phonenumber::metadata::Database;
-use phonenumber::{Mode, country};
 use std::cell::LazyCell;
 
 // The numbering plans, a copy of the file that the `phonenumber` crate is built from (Google libphonenumber,
@@ -31,7 +31,9 @@ pub fn e164(value: &str, region: Option<country::Id>) -> Result<String, Invalid>
     let found = PLANS.with(|plans| {
         candidates.into_iter().flatten().find_map(|(region, text)| {
             let number = phonenumber::parse_with(plans, region, &text).ok()?;
-            phonenumber::is_valid_with(plans, &number).then(|| number.format_with(plans).mode(Mode::E164).to_string())
+            // E.164 is the code and the national number. The formatter of the crate goes through every rule of how the
+            // country writes its numbers before it finds that it needs none, which costs as much as the check itself
+            phonenumber::is_valid_with(plans, &number).then(|| format!("+{}{}", number.country().code(), number.national()))
         })
     });
     if let Some(found) = found {

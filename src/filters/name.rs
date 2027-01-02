@@ -8,6 +8,21 @@ const PARTICLES: &[&str] = &[
 ];
 const ROMAN: &[&str] = &["ii", "iii", "iv", "vi", "vii", "viii"];
 
+/// Whether every word mixes the cases, so that none of them would be changed
+pub fn is_cased(value: &str) -> bool {
+    value
+        .split(' ')
+        .all(|word| word.is_empty() || (word.chars().any(changes_to_lower) && word.chars().any(changes_to_upper)))
+}
+
+fn changes_to_lower(c: char) -> bool {
+    !c.to_lowercase().eq([c])
+}
+
+fn changes_to_upper(c: char) -> bool {
+    !c.to_uppercase().eq([c])
+}
+
 pub fn person(value: &str) -> String {
     recase(value, true)
 }

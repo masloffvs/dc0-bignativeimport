@@ -254,7 +254,10 @@ fn what_comes_before_an_error_is_read() {
     for number in 0..100_000 {
         text.push_str(&format!("{{\"n\":{number},\"filler\":\"{}\"}}\n", "z".repeat(100)));
     }
-    for (name, tail, expected) in [("syntax.ndjson", "{\"n\" 1}\n", "document 100001 (line 100001"), ("cut.ndjson", "{\"n\":", "cut short")] {
+    for (name, tail, expected) in [
+        ("late-syntax.ndjson", "{\"n\" 1}\n", "document 100001 (line 100001"),
+        ("late-cut.ndjson", "{\"n\":", "cut short"),
+    ] {
         let file = Temporary::new(name, format!("{text}{tail}").as_bytes());
         let mut documents = Json::open(&file.0, &Options::new(), LIMIT).unwrap();
         for number in 0..100_000 {
